@@ -5,8 +5,8 @@ Hệ thống tìm kiếm ảnh từ văn bản (Text-to-Image Retrieval) hỗ tr
 ## Thành viên nhóm
 
 | STT | Họ và tên | MSSV |
-| :-: | :--- | :--- | :--- |
-| 1 | `Nguyễn Đình Tuấn Phúc` | `24521384` |
+| :-: | :--- | :--- |
+| 1 | Nguyễn Đình Tuấn Phúc | 24521384 |
 
 ## Mô tả ngắn
 
