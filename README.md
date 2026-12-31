@@ -4,11 +4,9 @@ Hệ thống tìm kiếm ảnh từ văn bản (Text-to-Image Retrieval) hỗ tr
 
 ## Thành viên nhóm
 
-| STT | Họ và tên | MSSV | Vai trò / Phụ trách |
+| STT | Họ và tên | MSSV |
 | :-: | :--- | :--- | :--- |
-| 1 | `<Điền họ tên thành viên 1>` | `<MSSV>` | Backend, DRES Gateway, Search Engine |
-| 2 | `<Điền họ tên thành viên 2>` | `<MSSV>` | Frontend UI, Đóng gói & Kiểm thử |
-| 3 | `<Điền họ tên thành viên 3>` | `<MSSV>` | Index Pipeline, Metadata (YOLO/BLIP) |
+| 1 | `Nguyễn Đình Tuấn Phúc` | `24521384` |
 
 ## Mô tả ngắn
 
