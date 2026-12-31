@@ -1,0 +1,4775 @@
+This file is a merged representation of a subset of the codebase, containing files not matching ignore patterns, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of a subset of the repository's contents that is considered the most important context.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching these patterns are excluded: data/**, venv/**, .venv/**, __pycache__/**, *.pt, *.npy, *.faiss, *.csv, *.jpg, *.png
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+backend/
+  app/
+    __init__.py
+    config.py
+    dres_client.py
+    gateway.py
+    main.py
+    metadata.py
+    query_pipeline.py
+    ratelimit.py
+    schemas.py
+    search.py
+    sessions.py
+  tests/
+    __init__.py
+    test_dres_client.py
+    test_gateway.py
+    test_search.py
+  Dockerfile
+docs/
+  STUDENT_GUIDE.md
+frontend/
+  app.js
+  index.html
+  style.css
+tools/
+  __init__.py
+  build_index.py
+  check_ids.py
+  generate_captions.py
+  generate_metadata.py
+  loadtest.js
+  mock_dres.py
+.env.example
+.gitignore
+docker-compose.yml
+pytest.ini
+README.md
+requirements.txt
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="backend/app/__init__.py">
+
+</file>
+
+<file path="backend/app/config.py">
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    # DRES
+    dres_base_url: str = "http://dres:8080"
+    dres_evaluation_id: str | None = None
+    dres_timeout_s: float = 5.0
+
+    # Index / data
+    index_path: Path = REPO_ROOT / "data" / "index.faiss"
+    ids_path: Path = REPO_ROOT / "data" / "ids.json"
+    images_dir: Path = REPO_ROOT / "data" / "images"
+    thumbs_dir: Path = REPO_ROOT / "data" / "thumbs"
+    metadata_path: Path = REPO_ROOT / "data" / "metadata.csv"
+
+    # Embedding model (must match tools/build_index.py)
+    embed_model_name: str = "ViT-B-16-SigLIP-384"
+    embed_pretrained: str = "webli"
+    encode_concurrency: int = 4
+
+    # Retrieval upgrades (Vietnamese translation + Query Expansion + RRF + Optional Rerank)
+    enable_translation: bool = True
+    translation_model: str = "Helsinki-NLP/opus-mt-vi-en"
+    enable_query_expansion: bool = True
+    rrf_k: int = 60
+    rrf_candidate_k: int = 150
+
+    # Optional 2nd-stage reranker (auto-enabled when rerank_embeddings_path exists)
+    rerank_embeddings_path: Path = REPO_ROOT / "data" / "embeddings_rerank.npy"
+    rerank_model_name: str = "ViT-B-16"
+    rerank_pretrained: str = "laion2b_s34b_b88k"
+    rerank_alpha: float = 0.4
+
+    # Session / security
+    session_secret: str = "dev-only-insecure-secret-change-me"
+    session_cookie_name: str = "retrieval_session"
+    session_max_age_s: int = 60 * 60 * 8
+    session_cookie_secure: bool = True
+
+    # Request limits
+    max_k: int = 100
+    default_k: int = 50
+    query_max_len: int = 300
+    rate_limit_per_min: int = 30
+    search_cache_size: int = 256
+
+    @property
+    def using_default_secret(self) -> bool:
+        return self.session_secret == "dev-only-insecure-secret-change-me"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+</file>
+
+<file path="backend/app/dres_client.py">
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+import httpx
+
+from .config import Settings
+
+
+Verdict = Literal["correct", "wrong", "pending", "rejected", "error"]
+
+_VERDICT_MAP: dict[str, Verdict] = {
+    "CORRECT": "correct",
+    "WRONG": "wrong",
+    "INDETERMINATE": "pending",
+    "UNDECIDABLE": "pending",
+}
+
+
+class DresError(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class DresAuthError(DresError):
+    """DRES rejected the session or login credentials."""
+
+    def __init__(
+        self,
+        message: str = "DRES session expired, please log in again",
+    ):
+        super().__init__("dres_unauthorized", message)
+
+
+@dataclass
+class DresUser:
+    id: str
+    username: str
+    role: str
+    session_id: str
+
+
+@dataclass
+class DresTask:
+    name: str
+    task_group: str
+    task_type: str
+    duration_s: int | None
+
+
+class DresClient:
+    """
+    DRES API v2 client.
+
+    Expected configuration:
+        DRES_BASE_URL=https://dres.2hbread.com/api/v2
+
+    Endpoint paths are relative to the configured base URL.
+    Do not append /api/v2 again.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
+        base_url = settings.dres_base_url.rstrip("/")
+
+        self._client = httpx.AsyncClient(
+            base_url=base_url,
+            timeout=settings.dres_timeout_s,
+            transport=transport,
+            follow_redirects=True,
+        )
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    # ---------------------------------------------------------
+    # LOGIN
+    # ---------------------------------------------------------
+
+    async def login(self, username: str, password: str) -> DresUser:
+        try:
+            resp = await self._client.post(
+                "/login",
+                json={
+                    "username": username,
+                    "password": password,
+                },
+            )
+        except httpx.TimeoutException as exc:
+            raise DresError(
+                "dres_timeout",
+                "DRES login timed out",
+            ) from exc
+        except httpx.RequestError as exc:
+            raise DresError(
+                "dres_connection_error",
+                "Cannot connect to DRES",
+            ) from exc
+
+        if resp.status_code == 200:
+            try:
+                data = resp.json()
+
+                return DresUser(
+                    id=str(data["id"]),
+                    username=str(data["username"]),
+                    role=str(data.get("role", "PARTICIPANT")),
+                    session_id=str(data["sessionId"]),
+                )
+            except (ValueError, KeyError, TypeError) as exc:
+                raise DresError(
+                    "dres_invalid_response",
+                    "DRES login response is invalid",
+                ) from exc
+
+        if resp.status_code in (400, 401):
+            raise DresAuthError(
+                _error_message(
+                    resp,
+                    "Sai tên đăng nhập hoặc mật khẩu",
+                )
+            )
+
+        raise DresError(
+            "dres_error",
+            f"DRES login failed: HTTP {resp.status_code}",
+        )
+
+    # ---------------------------------------------------------
+    # LOGOUT
+    # ---------------------------------------------------------
+
+    async def logout(self, session_id: str) -> None:
+        try:
+            resp = await self._client.get(
+                "/logout",
+                params={"session": session_id},
+            )
+        except httpx.RequestError as exc:
+            raise DresError(
+                "dres_connection_error",
+                "Cannot connect to DRES during logout",
+            ) from exc
+
+        if resp.status_code == 401:
+            raise DresAuthError()
+
+        if resp.status_code not in (200, 204):
+            raise DresError(
+                "dres_logout_error",
+                f"DRES logout failed: HTTP {resp.status_code}",
+            )
+
+    # ---------------------------------------------------------
+    # CURRENT TASK
+    # ---------------------------------------------------------
+
+    async def current_task(
+        self,
+        evaluation_id: str,
+        session_id: str,
+    ) -> DresTask | None:
+        try:
+            resp = await self._client.get(
+                f"/client/evaluation/currentTask/{evaluation_id}",
+                params={"session": session_id},
+            )
+        except httpx.TimeoutException as exc:
+            raise DresError(
+                "dres_timeout",
+                "DRES currentTask request timed out",
+            ) from exc
+        except httpx.RequestError as exc:
+            raise DresError(
+                "dres_connection_error",
+                "Cannot connect to DRES",
+            ) from exc
+
+        if resp.status_code == 404:
+            return None
+
+        if resp.status_code == 401:
+            raise DresAuthError()
+
+        if resp.status_code != 200:
+            raise DresError(
+                "dres_error",
+                f"DRES currentTask failed: HTTP {resp.status_code}",
+            )
+
+        try:
+            data = resp.json()
+
+            task_type = str(data.get("taskType", ""))
+            task_group = str(data.get("taskGroup", ""))
+
+            # Some DRES deployments identify QA through taskType
+            # instead of returning taskGroup="QA".
+            if "question" in task_type.lower():
+                task_group = "QA"
+            elif not task_group and "visual" in task_type.lower():
+                task_group = "KIS"
+
+            return DresTask(
+                name=str(data["name"]),
+                task_group=task_group,
+                task_type=task_type,
+                duration_s=data.get("duration"),
+            )
+
+        except (ValueError, KeyError, TypeError) as exc:
+            raise DresError(
+                "dres_invalid_response",
+                "DRES currentTask response is invalid",
+            ) from exc
+
+    # ---------------------------------------------------------
+    # SUBMIT KIS / QA
+    # ---------------------------------------------------------
+
+    async def submit(
+        self,
+        evaluation_id: str,
+        session_id: str,
+        media_item_name: str | None = None,
+        collection_name: str | None = None,
+        text: str | None = None,
+    ) -> tuple[Verdict, str]:
+        """
+        Submit one of two answer types:
+
+        KIS:
+            media_item_name="day1_Kitchen_....jpg"
+            collection_name="castle5000"
+
+        QA:
+            text="Answer text"
+
+        Exactly one of media_item_name or text is required.
+        """
+
+        if (media_item_name is None) == (text is None):
+            raise ValueError(
+                "Provide exactly one of media_item_name or text"
+            )
+
+        if text is not None:
+            normalized_text = text.strip()
+
+            if not normalized_text:
+                raise ValueError("Text answer cannot be empty")
+
+            answer: dict[str, str] = {
+                "text": normalized_text,
+            }
+
+        else:
+            answer = {
+                "mediaItemName": str(media_item_name),
+            }
+
+            if collection_name:
+                answer["mediaItemCollectionName"] = collection_name
+
+        body = {
+            "answerSets": [
+                {
+                    "answers": [answer],
+                }
+            ]
+        }
+
+        try:
+            resp = await self._client.post(
+                f"/submit/{evaluation_id}",
+                params={"session": session_id},
+                json=body,
+            )
+
+        except httpx.TimeoutException as exc:
+            raise DresError(
+                "dres_timeout",
+                "DRES request timed out",
+            ) from exc
+
+        except httpx.RequestError as exc:
+            raise DresError(
+                "dres_connection_error",
+                "Cannot connect to DRES",
+            ) from exc
+
+        if resp.status_code in (200, 202):
+            try:
+                data = resp.json()
+            except ValueError:
+                data = {}
+
+            if resp.status_code == 202:
+                return (
+                    "pending",
+                    data.get(
+                        "description",
+                        "Đã nhận, đang chờ chấm",
+                    ),
+                )
+
+            verdict = _VERDICT_MAP.get(
+                str(data.get("submission", "")).upper(),
+                "pending",
+            )
+
+            return (
+                verdict,
+                data.get("description", ""),
+            )
+
+        if resp.status_code == 401:
+            raise DresAuthError()
+
+        if resp.status_code == 404:
+            return (
+                "error",
+                _error_message(
+                    resp,
+                    "Không tìm thấy evaluation hoặc tài nguyên trên DRES",
+                ),
+            )
+
+        if resp.status_code == 412:
+            return (
+                "rejected",
+                _error_message(
+                    resp,
+                    "DRES từ chối submit (hết giờ hoặc không hợp lệ)",
+                ),
+            )
+
+        return (
+            "error",
+            _error_message(
+                resp,
+                f"DRES trả lỗi không rõ: HTTP {resp.status_code}",
+            ),
+        )
+
+    # ---------------------------------------------------------
+    # SERVER TIME
+    # ---------------------------------------------------------
+
+    async def server_time(self) -> int:
+        try:
+            resp = await self._client.get("/status/time")
+            resp.raise_for_status()
+
+            return int(resp.json()["timeStamp"])
+
+        except httpx.HTTPStatusError as exc:
+            raise DresError(
+                "dres_error",
+                f"DRES server time failed: HTTP {exc.response.status_code}",
+            ) from exc
+
+        except httpx.RequestError as exc:
+            raise DresError(
+                "dres_connection_error",
+                "Cannot connect to DRES",
+            ) from exc
+
+        except (ValueError, KeyError, TypeError) as exc:
+            raise DresError(
+                "dres_invalid_response",
+                "DRES server time response is invalid",
+            ) from exc
+
+
+def _error_message(
+    resp: httpx.Response,
+    fallback: str,
+) -> str:
+    try:
+        data = resp.json()
+
+        if isinstance(data, dict):
+            return str(data.get("description", fallback))
+
+    except (ValueError, TypeError):
+        pass
+
+    return fallback
+</file>
+
+<file path="backend/app/gateway.py">
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+from .config import Settings
+from .dres_client import DresAuthError, DresClient, DresError, DresTask, Verdict
+from .sessions import LocalSession, SessionStore
+
+
+DRES_COLLECTION_NAME = "castle5000"
+DRES_MEDIA_PREFIX = "day1_Kitchen_"
+
+
+class GatewayError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+class DresGateway:
+    """Single interface between a browser session cookie and DRES."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        client: DresClient,
+        sessions: SessionStore,
+    ):
+        self._settings = settings
+        self._client = client
+        self._sessions = sessions
+
+    def require_session(self, cookie: str | None) -> LocalSession:
+        session = self._sessions.resolve(cookie)
+        if session is None:
+            raise GatewayError(
+                401,
+                "unauthorized",
+                "Chưa đăng nhập hoặc phiên đã hết hạn",
+            )
+        return session
+
+    async def login(
+        self,
+        username: str,
+        password: str,
+    ) -> tuple[str, LocalSession]:
+        try:
+            user = await self._client.login(username, password)
+        except DresAuthError as exc:
+            raise GatewayError(401, exc.code, exc.message) from exc
+        except DresError as exc:
+            raise GatewayError(502, exc.code, exc.message) from exc
+
+        cookie = self._sessions.create(
+            dres_session_id=user.session_id,
+            dres_user_id=user.id,
+            username=user.username,
+            role=user.role,
+        )
+        return cookie, self._sessions.resolve(cookie)
+
+    async def logout(self, cookie: str | None) -> None:
+        session = self._sessions.resolve(cookie)
+
+        try:
+            if session is not None:
+                await self._client.logout(session.dres_session_id)
+        finally:
+            self._sessions.destroy(cookie)
+
+    async def current_task(
+        self,
+        cookie: str | None,
+    ) -> tuple[DresTask | None, int]:
+        session = self.require_session(cookie)
+
+        with self._dres_errors(cookie):
+            evaluation_id = self._require_evaluation_id()
+
+            task = await self._client.current_task(
+                evaluation_id,
+                session.dres_session_id,
+            )
+            server_time_ms = await self._client.server_time()
+
+        return task, server_time_ms
+
+    async def submit(
+        self,
+        cookie: str | None,
+        image_id: str,
+    ) -> tuple[Verdict, str]:
+        """Submit a KIS image using its original index ID."""
+        session = self.require_session(cookie)
+
+        media_item_name = self._to_dres_media_name(image_id)
+
+        with self._dres_errors(cookie):
+            return await self._client.submit(
+                evaluation_id=self._require_evaluation_id(),
+                session_id=session.dres_session_id,
+                media_item_name=media_item_name,
+                collection_name=DRES_COLLECTION_NAME,
+            )
+
+    async def submit_text(
+        self,
+        cookie: str | None,
+        text: str,
+    ) -> tuple[Verdict, str]:
+        """Submit a QA textual answer."""
+        session = self.require_session(cookie)
+
+        normalized_text = text.strip()
+        if not normalized_text:
+            raise GatewayError(
+                400,
+                "empty_answer",
+                "Câu trả lời không được để trống",
+            )
+
+        with self._dres_errors(cookie):
+            return await self._client.submit(
+                evaluation_id=self._require_evaluation_id(),
+                session_id=session.dres_session_id,
+                text=normalized_text,
+            )
+
+    @staticmethod
+    def _to_dres_media_name(image_id: str) -> str:
+        """Convert 08_1002.jpg to day1_Kitchen_08_1002."""
+        if not image_id or Path(image_id).name != image_id:
+            raise GatewayError(
+                400,
+                "invalid_image_id",
+                "Image ID không hợp lệ",
+            )
+
+        image_path = Path(image_id)
+
+        if image_path.suffix.lower() not in {".jpg", ".jpeg"}:
+            raise GatewayError(
+                400,
+                "invalid_image_id",
+                "Định dạng ảnh không được hỗ trợ",
+            )
+
+        return f"{DRES_MEDIA_PREFIX}{image_path.stem}"
+
+    def _require_evaluation_id(self) -> str:
+        evaluation_id = self._settings.dres_evaluation_id
+
+        if not evaluation_id:
+            raise GatewayError(
+                409,
+                "no_evaluation",
+                "Chưa cấu hình DRES_EVALUATION_ID",
+            )
+
+        return evaluation_id
+
+    @contextmanager
+    def _dres_errors(self, cookie: str | None) -> Iterator[None]:
+        try:
+            yield
+        except DresAuthError as exc:
+            self._sessions.destroy(cookie)
+            raise GatewayError(
+                401,
+                "session_expired",
+                "Phiên DRES đã hết hạn, hãy đăng nhập lại",
+            ) from exc
+        except DresError as exc:
+            raise GatewayError(
+                502,
+                exc.code,
+                exc.message,
+            ) from exc
+</file>
+
+<file path="backend/app/main.py">
+from __future__ import annotations
+
+import asyncio
+import csv
+import json
+import logging
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from .config import get_settings
+from .dres_client import DresClient
+from .gateway import DresGateway, GatewayError
+from .metadata import MetadataStore
+from .ratelimit import RateLimiter
+from .schemas import (
+    ImageMetadataResponse,
+    LoginRequest,
+    LoginResponse,
+    SearchRequest,
+    SearchResponse,
+    SubmitRequest,
+    SubmitResponse,
+    SubmitTextRequest,
+    TaskResponse,
+)
+from .search import SearchEngine
+from .sessions import LocalSession, SessionStore
+
+logger = logging.getLogger("retrieval")
+
+settings = get_settings()
+LOGS_DIR = Path(__file__).resolve().parents[2] / "logs"
+
+
+def _record_submission(entry: dict) -> None:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    jsonl_path = LOGS_DIR / "submissions_full.jsonl"
+    with jsonl_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    csv_path = LOGS_DIR / "submissions_report.csv"
+    fieldnames = [
+        "timestamp",
+        "username",
+        "task_name",
+        "task_group",
+        "verdict",
+        "query",
+        "translated_query",
+        "source_mode",
+        "submitted_id",
+        "dres_media_name",
+        "rank",
+        "score",
+        "top_10_ids",
+        "message",
+    ]
+    write_header = not csv_path.exists()
+    with csv_path.open("a", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if write_header:
+            writer.writeheader()
+        row = {k: entry.get(k, "") for k in fieldnames}
+        row["top_10_ids"] = " | ".join(entry.get("top_ids", [])[:10])
+        writer.writerow(row)
+
+
+class _TaskCache:
+    def __init__(self, ttl_s: float = 2.0):
+        self._ttl = ttl_s
+        self._value: TaskResponse | None = None
+        self._expires_at = 0.0
+
+    def get(self) -> TaskResponse | None:
+        if time.time() < self._expires_at:
+            return self._value
+        return None
+
+    def set(self, value: TaskResponse) -> None:
+        self._value = value
+        self._expires_at = time.time() + self._ttl
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if settings.using_default_secret:
+        logger.warning(
+            "SESSION_SECRET is using the insecure dev default; set it via env in production."
+        )
+    app.state.metadata_store = MetadataStore(settings.metadata_path)
+    app.state.search_engine = SearchEngine(settings, app.state.metadata_store)
+    app.state.dres_client = DresClient(settings)
+    app.state.gateway = DresGateway(
+        settings, app.state.dres_client, SessionStore(settings)
+    )
+    app.state.search_limiter = RateLimiter(settings.rate_limit_per_min)
+    app.state.submit_limiter = RateLimiter(settings.rate_limit_per_min)
+    app.state.task_cache = _TaskCache()
+    app.state.last_searches = {}
+    app.state.ready = True
+    logger.info("Loaded index with %d images", app.state.search_engine.num_images)
+    yield
+    await app.state.dres_client.aclose()
+
+
+app = FastAPI(title="Castle5000 Retrieval", lifespan=lifespan)
+
+
+def _error(code: str, message: str, status_code: int) -> JSONResponse:
+    return JSONResponse({"code": code, "message": message}, status_code=status_code)
+
+
+@app.exception_handler(RequestValidationError)
+async def on_validation_error(request: Request, exc: RequestValidationError):
+    return _error("invalid_request", "Dữ liệu gửi lên không hợp lệ", 422)
+
+
+@app.exception_handler(GatewayError)
+async def on_gateway_error(request: Request, exc: GatewayError):
+    return _error(exc.code, exc.message, exc.status)
+
+
+@app.exception_handler(HTTPException)
+async def on_http_exception(request: Request, exc: HTTPException):
+    detail = exc.detail
+    if isinstance(detail, dict) and "code" in detail:
+        return _error(detail["code"], detail["message"], exc.status_code)
+    return _error("error", str(detail), exc.status_code)
+
+
+def _cookie(request: Request) -> str | None:
+    return request.cookies.get(settings.session_cookie_name)
+
+
+def _require_session(request: Request) -> LocalSession:
+    return request.app.state.gateway.require_session(_cookie(request))
+
+
+@app.get("/health")
+async def health(request: Request):
+    if not getattr(request.app.state, "ready", False):
+        raise HTTPException(503, {"code": "not_ready", "message": "Đang nạp index"})
+    return {"status": "ok", "images": request.app.state.search_engine.num_images}
+
+
+@app.post("/api/login", response_model=LoginResponse)
+async def login(req: LoginRequest, request: Request, response: Response):
+    cookie_value, session = await request.app.state.gateway.login(req.username, req.password)
+    response.set_cookie(
+        settings.session_cookie_name,
+        cookie_value,
+        httponly=True,
+        secure=settings.session_cookie_secure,
+        samesite="lax",
+        max_age=settings.session_max_age_s,
+    )
+    return LoginResponse(username=session.username, role=session.role)
+
+
+@app.get("/api/me", response_model=LoginResponse)
+async def me(request: Request):
+    session = _require_session(request)
+    return LoginResponse(username=session.username, role=session.role)
+
+
+@app.post("/api/logout")
+async def logout(request: Request, response: Response):
+    await request.app.state.gateway.logout(_cookie(request))
+    response.delete_cookie(settings.session_cookie_name)
+    return {"status": "ok", "description": "logged out"}
+
+
+@app.post("/api/search", response_model=SearchResponse)
+async def search(req: SearchRequest, request: Request):
+    session = _require_session(request)
+
+    if not request.app.state.search_limiter.allow(session.username):
+        raise HTTPException(
+            429, {"code": "rate_limited", "message": "Tìm kiếm quá nhanh, vui lòng chờ"}
+        )
+
+    engine: SearchEngine = request.app.state.search_engine
+    results, took_ms, translated_query = await engine.search_with_meta(req.query, req.k)
+
+    request.app.state.last_searches[session.username] = {
+        "query": req.query,
+        "translated_query": translated_query,
+        "source_mode": "search",
+        "results": results,
+    }
+
+    return SearchResponse(
+        results=[
+            {"id": r["id"], "score": r["score"], "thumb": f"/thumbs/{r['id']}"}
+            for r in results
+        ],
+        took_ms=took_ms,
+        translated_query=translated_query,
+    )
+
+
+@app.get("/api/similar/{image_id}", response_model=SearchResponse)
+async def similar_images(image_id: str, request: Request, k: int = 60):
+    session = _require_session(request)
+    engine: SearchEngine = request.app.state.search_engine
+    if not engine.has_id(image_id):
+        raise HTTPException(404, {"code": "not_found", "message": "Không có ảnh này"})
+    t0 = time.perf_counter()
+    results = await asyncio.to_thread(engine.similar_by_id, image_id, min(k, settings.max_k))
+    took_ms = int((time.perf_counter() - t0) * 1000)
+
+    prev_ctx = request.app.state.last_searches.get(session.username, {})
+    request.app.state.last_searches[session.username] = {
+        "query": prev_ctx.get("query", f"similar:{image_id}"),
+        "translated_query": prev_ctx.get("translated_query", ""),
+        "source_mode": "similar",
+        "results": results,
+    }
+
+    return SearchResponse(
+        results=[
+            {"id": r["id"], "score": r["score"], "thumb": f"/thumbs/{r['id']}"}
+            for r in results
+        ],
+        took_ms=took_ms,
+        translated_query=f"Ảnh tương tự: {image_id}",
+    )
+
+
+@app.get("/api/neighbors/{image_id}", response_model=SearchResponse)
+async def neighbor_images(image_id: str, request: Request, radius: int = 18):
+    session = _require_session(request)
+    engine: SearchEngine = request.app.state.search_engine
+    if not engine.has_id(image_id):
+        raise HTTPException(404, {"code": "not_found", "message": "Không có ảnh này"})
+    t0 = time.perf_counter()
+    results = await asyncio.to_thread(engine.temporal_neighbors, image_id, min(radius, 40))
+    took_ms = int((time.perf_counter() - t0) * 1000)
+
+    prev_ctx = request.app.state.last_searches.get(session.username, {})
+    request.app.state.last_searches[session.username] = {
+        "query": prev_ctx.get("query", f"neighbors:{image_id}"),
+        "translated_query": prev_ctx.get("translated_query", ""),
+        "source_mode": "neighbors",
+        "results": results,
+    }
+
+    return SearchResponse(
+        results=[
+            {"id": r["id"], "score": r["score"], "thumb": f"/thumbs/{r['id']}"}
+            for r in results
+        ],
+        took_ms=took_ms,
+        translated_query=f"Chuỗi thời gian quanh: {image_id}",
+    )
+
+
+@app.get("/api/task", response_model=TaskResponse)
+async def get_task(request: Request):
+    _require_session(request)
+
+    if not settings.dres_evaluation_id:
+        return TaskResponse(running=False)
+
+    cached = request.app.state.task_cache.get()
+    if cached is not None:
+        return cached
+
+    task, server_time_ms = await request.app.state.gateway.current_task(_cookie(request))
+
+    if task is None:
+        result = TaskResponse(running=False, server_time_ms=server_time_ms)
+    else:
+        result = TaskResponse(
+            running=True,
+            name=task.name,
+            task_group=task.task_group,
+            task_type=task.task_type,
+            duration_s=task.duration_s,
+            server_time_ms=server_time_ms,
+        )
+    request.app.state.task_cache.set(result)
+    return result
+
+
+@app.post("/api/submit", response_model=SubmitResponse)
+async def submit(req: SubmitRequest, request: Request):
+    session = _require_session(request)
+
+    if not request.app.state.submit_limiter.allow(session.username):
+        raise HTTPException(
+            429, {"code": "rate_limited", "message": "Submit quá nhanh, vui lòng chờ"}
+        )
+
+    engine: SearchEngine = request.app.state.search_engine
+    if not engine.has_id(req.id):
+        raise HTTPException(
+            400, {"code": "unknown_id", "message": "ID ảnh không hợp lệ"}
+        )
+
+    verdict, message = await request.app.state.gateway.submit(_cookie(request), req.id)
+
+    last_ctx = request.app.state.last_searches.get(session.username, {})
+    last_results = last_ctx.get("results", [])
+    top_ids = req.top_ids or [r["id"] for r in last_results]
+    rank = req.rank
+    score = req.score
+    if rank is None and req.id in top_ids:
+        rank = top_ids.index(req.id) + 1
+    if score is None:
+        matched = next((r["score"] for r in last_results if r["id"] == req.id), None)
+        score = round(float(matched), 4) if matched is not None else None
+
+    cached_task = request.app.state.task_cache.get()
+    _record_submission({
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "username": session.username,
+        "task_name": cached_task.name if cached_task and cached_task.running else "",
+        "task_group": cached_task.task_group if cached_task and cached_task.running else "KIS",
+        "verdict": verdict,
+        "query": req.query or last_ctx.get("query", ""),
+        "translated_query": req.translated_query or last_ctx.get("translated_query", ""),
+        "source_mode": req.source_mode or last_ctx.get("source_mode", "search"),
+        "submitted_id": req.id,
+        "dres_media_name": f"day1_Kitchen_{Path(req.id).stem}",
+        "rank": rank if rank is not None else "N/A",
+        "score": score if score is not None else "",
+        "top_ids": top_ids,
+        "message": message,
+    })
+
+    return SubmitResponse(verdict=verdict, message=message)
+
+
+@app.post("/api/submit-text", response_model=SubmitResponse)
+async def submit_text(req: SubmitTextRequest, request: Request):
+    session = _require_session(request)
+
+    if not request.app.state.submit_limiter.allow(session.username):
+        raise HTTPException(
+            429,
+            {
+                "code": "rate_limited",
+                "message": "Submit quá nhanh, vui lòng chờ",
+            },
+        )
+
+    text = req.text.strip()
+    if not text:
+        raise HTTPException(
+            400,
+            {
+                "code": "empty_answer",
+                "message": "Câu trả lời không được để trống",
+            },
+        )
+
+    verdict, message = await request.app.state.gateway.submit_text(
+        _cookie(request),
+        text,
+    )
+
+    last_ctx = request.app.state.last_searches.get(session.username, {})
+    top_ids = req.top_ids or [r["id"] for r in last_ctx.get("results", [])]
+    cached_task = request.app.state.task_cache.get()
+    _record_submission({
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "username": session.username,
+        "task_name": cached_task.name if cached_task and cached_task.running else "",
+        "task_group": cached_task.task_group if cached_task and cached_task.running else "QA",
+        "verdict": verdict,
+        "query": req.query or last_ctx.get("query", ""),
+        "translated_query": req.translated_query or last_ctx.get("translated_query", ""),
+        "source_mode": "qa_text",
+        "submitted_id": text,
+        "dres_media_name": req.reference_id or "",
+        "rank": req.rank if req.rank is not None else "",
+        "score": "",
+        "top_ids": top_ids,
+        "message": message,
+    })
+
+    return SubmitResponse(verdict=verdict, message=message)
+
+
+@app.get("/api/logs/csv")
+async def download_logs_csv(request: Request):
+    _require_session(request)
+    csv_path = LOGS_DIR / "submissions_report.csv"
+    if not csv_path.exists():
+        raise HTTPException(404, {"code": "no_logs", "message": "Chưa có dữ liệu nộp bài"})
+    return FileResponse(
+        csv_path,
+        media_type="text/csv",
+        filename="castle5000_submissions_report.csv",
+    )
+
+
+@app.get("/api/metadata/{image_id}", response_model=ImageMetadataResponse)
+async def get_metadata(image_id: str, request: Request):
+    _require_session(request)
+    engine: SearchEngine = request.app.state.search_engine
+    if not engine.has_id(image_id):
+        raise HTTPException(404, {"code": "not_found", "message": "Không có ảnh này"})
+    store: MetadataStore = request.app.state.metadata_store
+    meta = store.get(image_id)
+    if meta is None:
+        raise HTTPException(404, {"code": "no_metadata", "message": "Không có metadata cho ảnh này"})
+    return ImageMetadataResponse(
+        owner=meta.owner,
+        day=meta.day,
+        hour=meta.hour,
+        frame=meta.frame,
+        classes=meta.classes,
+        class_count=meta.class_count,
+        description=meta.description,
+    )
+
+
+@app.get("/images/{image_id}")
+async def get_image(image_id: str, request: Request):
+    _require_session(request)
+    engine: SearchEngine = request.app.state.search_engine
+    if not engine.has_id(image_id):
+        raise HTTPException(404, {"code": "not_found", "message": "Không có ảnh này"})
+    path = settings.images_dir / image_id
+    if not path.exists():
+        raise HTTPException(404, {"code": "not_found", "message": "Không có ảnh này"})
+    return FileResponse(path, media_type="image/jpeg")
+
+
+@app.get("/thumbs/{image_id}")
+async def get_thumb(image_id: str, request: Request):
+    _require_session(request)
+    engine: SearchEngine = request.app.state.search_engine
+    if not engine.has_id(image_id):
+        raise HTTPException(404, {"code": "not_found", "message": "Không có ảnh này"})
+    path = settings.thumbs_dir / image_id
+    if not path.exists():
+        raise HTTPException(404, {"code": "not_found", "message": "Không có ảnh này"})
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800"})
+
+
+_frontend_dir = Path(__file__).resolve().parents[2] / "frontend"
+if _frontend_dir.exists():
+    app.mount("/", StaticFiles(directory=_frontend_dir, html=True), name="frontend")
+</file>
+
+<file path="backend/app/metadata.py">
+from __future__ import annotations
+
+import csv
+import json
+import logging
+from pathlib import Path
+from typing import NamedTuple
+
+logger = logging.getLogger("retrieval")
+
+
+class ImageMetadata(NamedTuple):
+    owner: str
+    day: str
+    hour: str
+    frame: str
+    classes: list[str]
+    class_count: dict[str, int]
+    description: str
+
+
+class MetadataStore:
+    """Loads per-image metadata keyed by served filename (e.g. "08_1002.jpg").
+
+    The source CSV's imageID column uses "day{N}_{Owner}_{hour}_{frame}",
+    which does not match the served filenames. The real filenames use a
+    zero-padded hour, so the join key is derived as f"{int(hour):02d}_{frame}.jpg".
+    """
+
+    def __init__(self, path: Path):
+        self._by_id: dict[str, ImageMetadata] = {}
+        if not path.exists():
+            logger.warning("Metadata file not found at %s; metadata lookups will be empty", path)
+            return
+        with path.open(newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                try:
+                    filename = f"{int(row['hour']):02d}_{row['frame']}.jpg"
+                    classes = json.loads(row["class"])
+                    class_count = json.loads(row["class_count"])
+                except (KeyError, ValueError) as exc:
+                    logger.warning("Skipping malformed metadata row %r: %s", row.get("imageID"), exc)
+                    continue
+                self._by_id[filename] = ImageMetadata(
+                    owner=row["owner"],
+                    day=row["day"],
+                    hour=row["hour"],
+                    frame=row["frame"],
+                    classes=classes,
+                    class_count=class_count,
+                    description=row["description"],
+                )
+        logger.info("Loaded metadata for %d images from %s", len(self._by_id), path)
+
+    def get(self, image_id: str) -> ImageMetadata | None:
+        return self._by_id.get(image_id)
+</file>
+
+<file path="backend/app/query_pipeline.py">
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+
+from .config import Settings
+
+logger = logging.getLogger("retrieval.query")
+
+_VI_CHAR_RE = re.compile(
+    r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class WeightedQuery:
+    text: str
+    weight: float
+
+
+class QueryPipeline:
+    """Detects VI/EN, translates VI->EN offline, and builds general multi-view queries."""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self._tokenizer = None
+        self._model = None
+        enable_trans = getattr(
+            settings,
+            "enable_translation",
+            getattr(settings, "enable_vi_translation", True),
+        )
+        if enable_trans:
+            self._load_translator()
+
+    def _load_translator(self) -> None:
+        try:
+            from transformers import MarianMTModel, MarianTokenizer
+
+            model_name = getattr(
+                self.settings,
+                "translation_model",
+                getattr(self.settings, "vi_en_model_name", "Helsinki-NLP/opus-mt-vi-en"),
+            )
+            self._tokenizer = MarianTokenizer.from_pretrained(model_name)
+            self._model = MarianMTModel.from_pretrained(model_name)
+            self._model.eval()
+            logger.info("VI->EN translation model loaded (%s).", model_name)
+        except Exception as exc:  # noqa: BLE001
+            self._tokenizer = None
+            self._model = None
+            logger.warning("Could not load VI->EN translator (%s); using raw query.", exc)
+
+    @staticmethod
+    def is_vietnamese(text: str) -> bool:
+        return bool(_VI_CHAR_RE.search(text))
+
+    def translate_vi_to_en(self, text: str) -> str:
+        if self._model is None or self._tokenizer is None:
+            return text
+        inputs = self._tokenizer([text], return_tensors="pt", padding=True, truncation=True)
+        translated = self._model.generate(**inputs, max_new_tokens=64)
+        out = self._tokenizer.decode(translated[0], skip_special_tokens=True).strip()
+        return out or text
+
+    @staticmethod
+    def _expand_english(en_query: str) -> list[str]:
+        clean = en_query.strip().rstrip(".")
+        lower = clean.lower()
+        candidates = [
+            f"Indoor room camera photo of {lower}",
+            f"A scene showing {lower}",
+        ]
+        seen = {lower, en_query.lower()}
+        out: list[str] = []
+        for c in candidates:
+            if c.lower() not in seen:
+                seen.add(c.lower())
+                out.append(c)
+        return out
+
+    def prepare_queries(self, raw_query: str) -> tuple[list[WeightedQuery], str | None]:
+        q = raw_query.strip()
+        if not q:
+            return [], None
+
+        if self.is_vietnamese(q):
+            en_query = self.translate_vi_to_en(q)
+            queries = [
+                WeightedQuery(text=en_query, weight=1.0),
+                WeightedQuery(text=q, weight=0.15),
+            ]
+            for exp in self._expand_english(en_query):
+                queries.append(WeightedQuery(text=exp, weight=0.4))
+            return queries, en_query
+
+        queries = [WeightedQuery(text=q, weight=1.0)]
+        for exp in self._expand_english(q):
+            queries.append(WeightedQuery(text=exp, weight=0.4))
+        return queries, q
+</file>
+
+<file path="backend/app/ratelimit.py">
+from __future__ import annotations
+
+import time
+from collections import defaultdict, deque
+
+
+class RateLimiter:
+    """Fixed-window-ish rate limiter, per user per endpoint, in memory."""
+
+    def __init__(self, limit_per_min: int):
+        self._limit = limit_per_min
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def allow(self, key: str) -> bool:
+        now = time.time()
+        window_start = now - 60
+        hits = self._hits[key]
+        while hits and hits[0] < window_start:
+            hits.popleft()
+        if len(hits) >= self._limit:
+            return False
+        hits.append(now)
+        return True
+</file>
+
+<file path="backend/app/schemas.py">
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+from .config import get_settings
+
+_settings = get_settings()
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class LoginResponse(BaseModel):
+    username: str
+    role: str
+
+
+class SearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=_settings.query_max_len)
+    k: int = Field(default=_settings.default_k, ge=1, le=_settings.max_k)
+
+
+class SearchResultItem(BaseModel):
+    id: str
+    score: float
+    thumb: str
+
+
+class SearchResponse(BaseModel):
+    results: list[SearchResultItem]
+    took_ms: int
+    translated_query: str | None = None
+
+
+class SubmitRequest(BaseModel):
+    id: str = Field(min_length=1, max_length=256)
+    query: str | None = None
+    translated_query: str | None = None
+    rank: int | None = None
+    score: float | None = None
+    source_mode: str | None = None
+    top_ids: list[str] | None = None
+
+
+class SubmitTextRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=10000)
+    query: str | None = None
+    translated_query: str | None = None
+    reference_id: str | None = None
+    rank: int | None = None
+    top_ids: list[str] | None = None
+
+
+class SubmitResponse(BaseModel):
+    verdict: str
+    message: str
+
+
+class ImageMetadataResponse(BaseModel):
+    owner: str
+    day: str
+    hour: str
+    frame: str
+    classes: list[str]
+    class_count: dict[str, int]
+    description: str
+
+
+class TaskResponse(BaseModel):
+    running: bool
+    name: str | None = None
+    task_group: str | None = None
+    task_type: str | None = None
+    duration_s: int | None = None
+    server_time_ms: int | None = None
+
+
+class ErrorResponse(BaseModel):
+    code: str
+    message: str
+</file>
+
+<file path="backend/app/search.py">
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import os
+import re
+import threading
+import time
+from collections import Counter, OrderedDict
+from pathlib import Path
+
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+import faiss
+import numpy as np
+import open_clip
+import torch
+
+faiss.omp_set_num_threads(1)
+torch.set_num_threads(1)
+
+from .config import Settings
+from .metadata import MetadataStore
+from .query_pipeline import QueryPipeline
+
+logger = logging.getLogger("retrieval.search")
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_STOPWORDS = {
+    "a", "an", "the", "in", "on", "at", "of", "with", "and", "or", "is", "are",
+    "to", "for", "by", "from", "as", "into", "near", "indoor", "scene", "containing",
+}
+
+
+def _tokenize(text: str) -> list[str]:
+    return [t for t in _TOKEN_RE.findall(text.lower()) if t not in _STOPWORDS and len(t) > 1]
+
+
+class BM25Index:
+    """Lightweight in-memory BM25 lexical index over image captions and object labels."""
+
+    def __init__(self, docs: list[list[str]], k1: float = 1.5, b: float = 0.75):
+        self.n_docs = len(docs)
+        self.k1 = k1
+        self.b = b
+        self.doc_freqs: list[Counter[str]] = [Counter(d) for d in docs]
+        self.doc_lens = np.array([len(d) for d in docs], dtype="float32")
+        self.avgdl = float(self.doc_lens.mean()) if self.n_docs > 0 else 1.0
+
+        df: Counter[str] = Counter()
+        for freq in self.doc_freqs:
+            for term in freq:
+                df[term] += 1
+
+        self.idf: dict[str, float] = {
+            term: math.log(1.0 + (self.n_docs - count + 0.5) / (count + 0.5))
+            for term, count in df.items()
+        }
+
+    def score_all(self, query_text: str) -> np.ndarray:
+        scores = np.zeros(self.n_docs, dtype="float32")
+        q_terms = _tokenize(query_text)
+        if not q_terms or self.n_docs == 0 or self.avgdl <= 0:
+            return scores
+
+        for term in set(q_terms):
+            idf = self.idf.get(term)
+            if idf is None:
+                continue
+            for i, freq in enumerate(self.doc_freqs):
+                tf = freq.get(term, 0)
+                if tf > 0:
+                    denom = tf + self.k1 * (1.0 - self.b + self.b * (self.doc_lens[i] / self.avgdl))
+                    scores[i] += idf * (tf * (self.k1 + 1.0)) / denom
+        return scores
+
+
+class IndexNotBuiltError(RuntimeError):
+    pass
+
+
+class VectorIndex:
+    """Pure top-k search over a FAISS flat index + parallel id table."""
+
+    def __init__(self, index: faiss.Index, ids: list[str]):
+        if index.ntotal != len(ids):
+            raise IndexNotBuiltError(
+                f"Index has {index.ntotal} vectors but {len(ids)} ids were given"
+            )
+        self.index = index
+        self.ids = ids
+        self.id_set = set(ids)
+        self.id_to_idx = {img_id: i for i, img_id in enumerate(ids)}
+
+    @classmethod
+    def load(cls, index_path: Path, ids_path: Path) -> "VectorIndex":
+        if not index_path.exists() or not ids_path.exists():
+            raise IndexNotBuiltError(
+                f"Missing index at {index_path} or ids at {ids_path}. "
+                "Run `python tools/build_index.py` first."
+            )
+        ids = json.loads(ids_path.read_text(encoding="utf-8"))
+        index = faiss.read_index(str(index_path))
+        return cls(index, ids)
+
+    @property
+    def num_images(self) -> int:
+        return len(self.ids)
+
+    def has_id(self, image_id: str) -> bool:
+        return image_id in self.id_set
+
+    def search_vector(self, vec: np.ndarray, k: int) -> list[dict]:
+        k = min(k, self.num_images)
+        if k <= 0:
+            return []
+        scores, idxs = self.index.search(vec, k)
+        results: list[dict] = []
+        for score, idx in zip(scores[0], idxs[0]):
+            if idx < 0:
+                continue
+            results.append({"id": self.ids[idx], "score": float(score)})
+        return results
+
+    def search_batch(self, vecs: np.ndarray, k: int) -> list[list[tuple[int, float]]]:
+        k = min(k, self.num_images)
+        if k <= 0 or vecs.shape[0] == 0:
+            return []
+        scores, idxs = self.index.search(vecs, k)
+        batch_hits: list[list[tuple[int, float]]] = []
+        for row_scores, row_idxs in zip(scores, idxs):
+            hits = [
+                (int(idx), float(score))
+                for score, idx in zip(row_scores, row_idxs)
+                if idx >= 0
+            ]
+            batch_hits.append(hits)
+        return batch_hits
+
+
+def _minmax_norm(values: np.ndarray) -> np.ndarray:
+    if values.size == 0:
+        return values
+    vmin = float(values.min())
+    vmax = float(values.max())
+    if vmax - vmin < 1e-9:
+        return np.zeros_like(values, dtype="float32")
+    return ((values - vmin) / (vmax - vmin)).astype("float32")
+
+
+def _temporal_sort_key(img_id: str) -> tuple[int, int, str]:
+    """Parse '08_1002.jpg' -> (8, 1002, '08_1002.jpg') for chronological sorting."""
+    stem = Path(img_id).stem
+    parts = stem.split("_")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[-1].isdigit():
+        return (int(parts[0]), int(parts[-1]), img_id)
+    return (10**9, 10**9, img_id)
+
+
+class SearchEngine:
+    """Hybrid Dense (CLIP + 2nd-stage Rerank) + Sparse (BM25 Caption) SearchEngine."""
+
+    def __init__(self, settings: Settings, metadata_store: MetadataStore | None = None):
+        self.settings = settings
+        self.metadata_store = metadata_store
+        self._cache_lock = threading.Lock()
+        self._cache: OrderedDict[tuple[str, int], tuple[list[dict], str | None]] = OrderedDict()
+        self._semaphore = asyncio.Semaphore(settings.encode_concurrency)
+        self.vector_index = VectorIndex.load(settings.index_path, settings.ids_path)
+        self.chronological_ids = sorted(self.vector_index.ids, key=_temporal_sort_key)
+        self.chrono_pos = {img_id: i for i, img_id in enumerate(self.chronological_ids)}
+        self.query_pipeline = QueryPipeline(settings)
+        self._load_model()
+        self._load_optional_reranker()
+        self._build_bm25_index()
+
+    def _load_model(self) -> None:
+        s = self.settings
+        self.device = "mps" if torch.backends.mps.is_available() else "cpu"
+        self.model, _, _ = open_clip.create_model_and_transforms(
+            s.embed_model_name, pretrained=s.embed_pretrained, device=self.device
+        )
+        self.model.eval()
+        self.tokenizer = open_clip.get_tokenizer(s.embed_model_name)
+
+    def _load_optional_reranker(self) -> None:
+        self.rerank_embeddings: np.ndarray | None = None
+        self.rerank_model = None
+        self.rerank_tokenizer = None
+
+        rerank_path = self.settings.rerank_embeddings_path
+        if not rerank_path.exists():
+            logger.info("No rerank embeddings at %s; running primary encoder only.", rerank_path)
+            return
+
+        try:
+            emb = np.load(rerank_path).astype("float32")
+            if emb.shape[0] != self.vector_index.num_images:
+                logger.warning(
+                    "Rerank rows (%d) != index size (%d); skipping.",
+                    emb.shape[0],
+                    self.vector_index.num_images,
+                )
+                return
+            norms = np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-9)
+            self.rerank_embeddings = np.ascontiguousarray(emb / norms)
+
+            self.rerank_model, _, _ = open_clip.create_model_and_transforms(
+                self.settings.rerank_model_name,
+                pretrained=self.settings.rerank_pretrained,
+                device=self.device,
+            )
+            self.rerank_model.eval()
+            self.rerank_tokenizer = open_clip.get_tokenizer(self.settings.rerank_model_name)
+            logger.info(
+                "Loaded 2nd-stage reranker (%s / %s) shape=%s",
+                self.settings.rerank_model_name,
+                self.settings.rerank_pretrained,
+                self.rerank_embeddings.shape,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.rerank_embeddings = None
+            self.rerank_model = None
+            logger.warning("Failed to load optional reranker: %s", exc)
+
+    def _build_bm25_index(self) -> None:
+        self.bm25: BM25Index | None = None
+        if self.metadata_store is None:
+            return
+        docs: list[list[str]] = []
+        non_empty = 0
+        for img_id in self.vector_index.ids:
+            meta = self.metadata_store.get(img_id)
+            if meta is None:
+                docs.append([])
+                continue
+            raw_text = f"{meta.description} {' '.join(meta.classes)}"
+            raw_text = raw_text.replace("couch", "couch sofa").replace(
+                "cell phone", "cell phone smartphone"
+            )
+            toks = _tokenize(raw_text)
+            if toks:
+                non_empty += 1
+            docs.append(toks)
+        if non_empty > 0:
+            self.bm25 = BM25Index(docs)
+            logger.info("Built BM25 lexical index over %d captioned images.", non_empty)
+
+    @property
+    def num_images(self) -> int:
+        return self.vector_index.num_images
+
+    def has_id(self, image_id: str) -> bool:
+        return self.vector_index.has_id(image_id)
+
+    def _encode_texts_sync(self, texts: list[str]) -> np.ndarray:
+        tokens = self.tokenizer(texts).to(self.device)
+        with torch.no_grad():
+            feats = self.model.encode_text(tokens)
+            feats = feats / feats.norm(dim=-1, keepdim=True)
+        return np.ascontiguousarray(feats.cpu().numpy().astype("float32"))
+
+    def _encode_rerank_text_sync(self, text: str) -> np.ndarray:
+        assert self.rerank_model is not None and self.rerank_tokenizer is not None
+        tokens = self.rerank_tokenizer([text]).to(self.device)
+        with torch.no_grad():
+            feats = self.rerank_model.encode_text(tokens)
+            feats = feats / feats.norm(dim=-1, keepdim=True)
+        return np.ascontiguousarray(feats.cpu().numpy().astype("float32"))
+
+    async def encode_text(self, query: str) -> np.ndarray:
+        async with self._semaphore:
+            return await asyncio.to_thread(self._encode_texts_sync, [query])
+
+    def _cache_get(self, key: tuple[str, int]) -> tuple[list[dict], str | None] | None:
+        with self._cache_lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                return self._cache[key]
+        return None
+
+    def _cache_put(self, key: tuple[str, int], value: tuple[list[dict], str | None]) -> None:
+        with self._cache_lock:
+            self._cache[key] = value
+            self._cache.move_to_end(key)
+            while len(self._cache) > self.settings.search_cache_size:
+                self._cache.popitem(last=False)
+
+    def _search_pipeline_sync(
+        self, raw_query: str, k: int
+    ) -> tuple[list[dict], str | None]:
+        weighted_queries, translated_en = self.query_pipeline.prepare_queries(raw_query)
+        if not weighted_queries:
+            return [], None
+
+        primary_en = translated_en or weighted_queries[0].text
+        texts = [wq.text for wq in weighted_queries]
+        vecs = self._encode_texts_sync(texts)
+
+        candidate_k = max(k, 200)
+        batch_hits = self.vector_index.search_batch(vecs, candidate_k)
+
+        rrf_k = self.settings.rrf_k
+        rrf_scores: dict[int, float] = {}
+        for wq, hits in zip(weighted_queries, batch_hits):
+            for rank, (img_idx, _) in enumerate(hits, start=1):
+                rrf_scores[img_idx] = rrf_scores.get(img_idx, 0.0) + (wq.weight / (rrf_k + rank))
+
+        bm25_all: np.ndarray | None = None
+        if self.bm25 is not None:
+            bm25_all = self.bm25.score_all(primary_en)
+            top_lex = np.argsort(-bm25_all)[:100]
+            for rank, idx_np in enumerate(top_lex, start=1):
+                idx = int(idx_np)
+                if bm25_all[idx] <= 0:
+                    break
+                rrf_scores[idx] = rrf_scores.get(idx, 0.0) + (0.55 / (rrf_k + rank))
+
+        ranked_indices = sorted(rrf_scores.keys(), key=lambda i: rrf_scores[i], reverse=True)[:candidate_k]
+        if not ranked_indices:
+            return [], translated_en
+
+        rrf_arr = np.array([rrf_scores[i] for i in ranked_indices], dtype="float32")
+        score = _minmax_norm(rrf_arr)
+
+        if self.rerank_embeddings is not None and self.rerank_model is not None:
+            q_rerank = self._encode_rerank_text_sync(primary_en)[0]
+            rerank_raw = self.rerank_embeddings[ranked_indices] @ q_rerank
+            alpha = self.settings.rerank_alpha
+            score = (1.0 - alpha) * score + alpha * _minmax_norm(rerank_raw)
+
+        if bm25_all is not None:
+            lex_sub = bm25_all[ranked_indices]
+            if float(lex_sub.max()) > 0:
+                score = 0.80 * score + 0.20 * _minmax_norm(lex_sub)
+
+        order = np.argsort(-score)[:k]
+        results = [
+            {
+                "id": self.vector_index.ids[ranked_indices[int(pos)]],
+                "score": float(score[int(pos)]),
+            }
+            for pos in order
+        ]
+        return results, translated_en
+
+    def similar_by_id(self, image_id: str, k: int = 60) -> list[dict]:
+        idx = self.vector_index.id_to_idx.get(image_id)
+        if idx is None:
+            return []
+        vec = self.vector_index.index.reconstruct(idx).reshape(1, -1)
+        return self.vector_index.search_vector(vec, k)
+
+    def temporal_neighbors(self, image_id: str, radius: int = 18) -> list[dict]:
+        pos = self.chrono_pos.get(image_id)
+        if pos is None:
+            return []
+        start = max(0, pos - radius)
+        end = min(len(self.chronological_ids), pos + radius + 1)
+        return [
+            {
+                "id": self.chronological_ids[i],
+                "score": 1.0 if i == pos else max(0.1, 1.0 - abs(i - pos) * 0.02),
+            }
+            for i in range(start, end)
+        ]
+
+    async def search_with_meta(
+        self, query: str, k: int
+    ) -> tuple[list[dict], int, str | None]:
+        key = (query.strip(), k)
+        cached = self._cache_get(key)
+        if cached is not None:
+            results, translated_en = cached
+            return results, 0, translated_en
+
+        t0 = time.perf_counter()
+        async with self._semaphore:
+            results, translated_en = await asyncio.to_thread(
+                self._search_pipeline_sync, query, k
+            )
+        took_ms = int((time.perf_counter() - t0) * 1000)
+
+        self._cache_put(key, (results, translated_en))
+        return results, took_ms, translated_en
+
+    async def search(self, query: str, k: int) -> tuple[list[dict], int]:
+        results, took_ms, _ = await self.search_with_meta(query, k)
+        return results, took_ms
+</file>
+
+<file path="backend/app/sessions.py">
+from __future__ import annotations
+
+import secrets
+import time
+from dataclasses import dataclass
+
+from itsdangerous import BadSignature, SignatureExpired, TimestampSigner
+
+from .config import Settings
+
+
+@dataclass
+class LocalSession:
+    dres_session_id: str
+    dres_user_id: str
+    username: str
+    role: str
+    created_at: float
+
+
+class SessionStore:
+    """Maps our own signed, HttpOnly cookie to the DRES session id.
+
+    The DRES session token never reaches the browser (per technical note
+    section 6); only our own opaque, signed token does. In-memory is fine
+    since the whole system is a single backend process (note section 3/4).
+    """
+
+    def __init__(self, settings: Settings):
+        self._settings = settings
+        self._signer = TimestampSigner(settings.session_secret)
+        self._sessions: dict[str, LocalSession] = {}
+
+    def create(self, dres_session_id: str, dres_user_id: str, username: str, role: str) -> str:
+        token = secrets.token_urlsafe(32)
+        self._sessions[token] = LocalSession(
+            dres_session_id=dres_session_id,
+            dres_user_id=dres_user_id,
+            username=username,
+            role=role,
+            created_at=time.time(),
+        )
+        return self._signer.sign(token).decode("utf-8")
+
+    def resolve(self, cookie_value: str | None) -> LocalSession | None:
+        if not cookie_value:
+            return None
+        try:
+            token = self._signer.unsign(
+                cookie_value, max_age=self._settings.session_max_age_s
+            ).decode("utf-8")
+        except (BadSignature, SignatureExpired):
+            return None
+        return self._sessions.get(token)
+
+    def destroy(self, cookie_value: str | None) -> None:
+        if not cookie_value:
+            return
+        try:
+            token = self._signer.unsign(cookie_value).decode("utf-8")
+        except (BadSignature, SignatureExpired):
+            return
+        self._sessions.pop(token, None)
+</file>
+
+<file path="backend/tests/__init__.py">
+
+</file>
+
+<file path="backend/tests/test_dres_client.py">
+import httpx
+import pytest
+
+from app.config import Settings
+from app.dres_client import DresAuthError, DresClient
+from tools.mock_dres import EVALUATION_ID, SESSION_ID, app as mock_dres_app
+
+
+@pytest.fixture
+def client() -> DresClient:
+    transport = httpx.ASGITransport(app=mock_dres_app)
+    settings = Settings(dres_base_url="http://mock-dres")
+    return DresClient(settings, transport=transport)
+
+
+async def test_login_success(client: DresClient):
+    user = await client.login("student", "student")
+    assert user.session_id == SESSION_ID
+    assert user.username == "student"
+
+
+async def test_login_failure_raises_auth_error(client: DresClient):
+    with pytest.raises(DresAuthError):
+        await client.login("student", "wrong-password")
+
+
+async def test_current_task_running(client: DresClient):
+    task = await client.current_task(EVALUATION_ID, SESSION_ID)
+    assert task is not None
+    assert task.name == "Task 1"
+    assert task.duration_s == 300
+
+
+async def test_current_task_unknown_evaluation_returns_none(client: DresClient):
+    task = await client.current_task("no-such-eval", SESSION_ID)
+    assert task is None
+
+
+async def test_current_task_bad_session_raises_auth_error(client: DresClient):
+    with pytest.raises(DresAuthError):
+        await client.current_task(EVALUATION_ID, "bad-session")
+
+
+async def test_submit_correct(client: DresClient):
+    verdict, _ = await client.submit(
+        EVALUATION_ID,
+        SESSION_ID,
+        "any-id.jpg",
+        collection_name="castle5000",
+    )
+    assert verdict == "correct"
+
+
+async def test_submit_wrong(client: DresClient):
+    verdict, _ = await client.submit(
+        EVALUATION_ID,
+        SESSION_ID,
+        "wrong-id",
+        collection_name="castle5000",
+    )
+    assert verdict == "wrong"
+
+
+async def test_submit_pending_202(client: DresClient):
+    verdict, _ = await client.submit(
+        EVALUATION_ID,
+        SESSION_ID,
+        "trigger-202",
+        collection_name="castle5000",
+    )
+    assert verdict == "pending"
+
+
+async def test_submit_rejected_412(client: DresClient):
+    verdict, message = await client.submit(
+        EVALUATION_ID,
+        SESSION_ID,
+        "trigger-412",
+        collection_name="castle5000",
+    )
+    assert verdict == "rejected"
+    assert message
+
+async def test_submit_not_found_404(client: DresClient):
+    verdict, message = await client.submit(EVALUATION_ID, SESSION_ID, "trigger-404")
+    assert verdict == "error"
+    assert message
+
+
+
+
+
+async def test_submit_bad_session_raises_auth_error(client: DresClient):
+    with pytest.raises(DresAuthError):
+        await client.submit(EVALUATION_ID, "bad-session", "any-id.jpg")
+
+
+async def test_server_time(client: DresClient):
+    ts = await client.server_time()
+    assert ts > 0
+
+
+async def test_submit_qa_text(client: DresClient):
+    verdict, message = await client.submit(
+        EVALUATION_ID,
+        SESSION_ID,
+        text="A person is cooking in the kitchen.",
+    )
+
+    assert verdict == "correct"
+    assert message == "correct"
+
+
+async def test_submit_requires_exactly_one_answer(client: DresClient):
+    with pytest.raises(ValueError):
+        await client.submit(
+            EVALUATION_ID,
+            SESSION_ID,
+        )
+
+    with pytest.raises(ValueError):
+        await client.submit(
+            EVALUATION_ID,
+            SESSION_ID,
+            media_item_name="image.jpg",
+            text="A person is cooking.",
+        )
+</file>
+
+<file path="backend/tests/test_gateway.py">
+import httpx
+import pytest
+
+from app.config import Settings
+from app.dres_client import DresClient
+from app.gateway import DresGateway, GatewayError
+from app.sessions import SessionStore
+from tools.mock_dres import EVALUATION_ID, app as mock_dres_app
+
+
+def make_gateway(evaluation_id: str | None = EVALUATION_ID) -> DresGateway:
+    settings = Settings(
+        dres_base_url="http://mock-dres",
+        dres_evaluation_id=evaluation_id,
+        session_secret="test-secret",
+    )
+    client = DresClient(settings, transport=httpx.ASGITransport(app=mock_dres_app))
+    return DresGateway(settings, client, SessionStore(settings))
+
+
+async def test_login_returns_cookie_and_session():
+    gateway = make_gateway()
+    cookie, session = await gateway.login("student", "student")
+    assert session.username == "student"
+    assert gateway.require_session(cookie).username == "student"
+
+
+async def test_login_wrong_password_is_401():
+    gateway = make_gateway()
+    with pytest.raises(GatewayError) as exc:
+        await gateway.login("student", "nope")
+    assert exc.value.status == 401
+
+
+async def test_require_session_without_cookie_is_401():
+    gateway = make_gateway()
+    with pytest.raises(GatewayError) as exc:
+        gateway.require_session(None)
+    assert exc.value.status == 401
+    assert exc.value.code == "unauthorized"
+
+
+async def test_logout_invalidates_session():
+    gateway = make_gateway()
+    cookie, _ = await gateway.login("student", "student")
+    await gateway.logout(cookie)
+    with pytest.raises(GatewayError):
+        gateway.require_session(cookie)
+
+
+async def test_submit_correct():
+    gateway = make_gateway()
+    cookie, _ = await gateway.login("student", "student")
+    verdict, _ = await gateway.submit(cookie, "08_1002.jpg")
+    assert verdict == "correct"
+
+
+async def test_submit_without_evaluation_is_409():
+    gateway = make_gateway(evaluation_id=None)
+    cookie, _ = await gateway.login("student", "student")
+    with pytest.raises(GatewayError) as exc:
+        await gateway.submit(cookie, "08_1002.jpg")
+    assert exc.value.status == 409
+
+
+async def test_current_task_running():
+    gateway = make_gateway()
+    cookie, _ = await gateway.login("student", "student")
+    task, server_time_ms = await gateway.current_task(cookie)
+    assert task is not None and task.name == "Task 1"
+    assert server_time_ms > 0
+
+
+async def test_dres_session_expiry_destroys_local_session(monkeypatch):
+    gateway = make_gateway()
+    cookie, session = await gateway.login("student", "student")
+    session.dres_session_id = "expired-on-dres"
+
+    with pytest.raises(GatewayError) as exc:
+        await gateway.submit(cookie, "08_1002.jpg")
+    assert exc.value.status == 401
+    assert exc.value.code == "session_expired"
+
+    with pytest.raises(GatewayError):
+        gateway.require_session(cookie)
+
+
+async def test_submit_converts_image_id_to_dres_media_name():
+    gateway = make_gateway()
+    cookie, _ = await gateway.login("student", "student")
+
+    verdict, _ = await gateway.submit(cookie, "08_1002.jpg")
+
+    assert verdict == "correct"
+
+
+async def test_submit_text_qa():
+    gateway = make_gateway()
+    cookie, _ = await gateway.login("student", "student")
+
+    verdict, message = await gateway.submit_text(
+        cookie,
+        "  A person is cooking in the kitchen.  ",
+    )
+
+    assert verdict == "correct"
+    assert message == "correct"
+
+
+async def test_submit_text_empty_answer_is_400():
+    gateway = make_gateway()
+    cookie, _ = await gateway.login("student", "student")
+
+    with pytest.raises(GatewayError) as exc:
+        await gateway.submit_text(cookie, "   ")
+
+    assert exc.value.status == 400
+    assert exc.value.code == "empty_answer"
+
+
+async def test_submit_invalid_image_id_is_400():
+    gateway = make_gateway()
+    cookie, _ = await gateway.login("student", "student")
+
+    with pytest.raises(GatewayError) as exc:
+        await gateway.submit(cookie, "../secret.jpg")
+
+    assert exc.value.status == 400
+    assert exc.value.code == "invalid_image_id"
+
+
+async def test_submit_text_without_evaluation_is_409():
+    gateway = make_gateway(evaluation_id=None)
+    cookie, _ = await gateway.login("student", "student")
+
+    with pytest.raises(GatewayError) as exc:
+        await gateway.submit_text(cookie, "A person is cooking.")
+
+    assert exc.value.status == 409
+</file>
+
+<file path="backend/tests/test_search.py">
+import numpy as np
+import pytest
+
+from app.search import IndexNotBuiltError, VectorIndex
+
+
+def _make_index(vectors: np.ndarray):
+    import faiss
+
+    index = faiss.IndexFlatIP(vectors.shape[1])
+    index.add(vectors.astype("float32"))
+    return index
+
+
+def _unit(v: list[float]) -> np.ndarray:
+    arr = np.array(v, dtype="float32")
+    return arr / np.linalg.norm(arr)
+
+
+def test_search_vector_orders_by_score_desc():
+    ids = ["a.jpg", "b.jpg", "c.jpg"]
+    # b is closest to the query direction, then a, then c (orthogonal-ish)
+    vectors = np.stack([_unit([1, 0.2]), _unit([1, 0]), _unit([0, 1])])
+    index = VectorIndex(_make_index(vectors), ids)
+
+    query = _unit([1, 0]).reshape(1, -1)
+    results = index.search_vector(query, k=3)
+
+    assert [r["id"] for r in results] == ["b.jpg", "a.jpg", "c.jpg"]
+    # scores should be non-increasing
+    scores = [r["score"] for r in results]
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_search_vector_respects_k_limit():
+    ids = [f"{i}.jpg" for i in range(10)]
+    vectors = np.stack([_unit([1, i * 0.01]) for i in range(10)])
+    index = VectorIndex(_make_index(vectors), ids)
+
+    query = _unit([1, 0]).reshape(1, -1)
+    results = index.search_vector(query, k=3)
+
+    assert len(results) == 3
+
+
+def test_search_vector_k_larger_than_corpus_is_capped():
+    ids = ["a.jpg", "b.jpg"]
+    vectors = np.stack([_unit([1, 0]), _unit([0, 1])])
+    index = VectorIndex(_make_index(vectors), ids)
+
+    query = _unit([1, 0]).reshape(1, -1)
+    results = index.search_vector(query, k=100)
+
+    assert len(results) == 2
+
+
+def test_has_id():
+    ids = ["x.jpg", "y.jpg"]
+    vectors = np.stack([_unit([1, 0]), _unit([0, 1])])
+    index = VectorIndex(_make_index(vectors), ids)
+
+    assert index.has_id("x.jpg")
+    assert not index.has_id("z.jpg")
+
+
+def test_mismatched_index_and_ids_raises():
+    ids = ["x.jpg"]
+    vectors = np.stack([_unit([1, 0]), _unit([0, 1])])
+    with pytest.raises(IndexNotBuiltError):
+        VectorIndex(_make_index(vectors), ids)
+
+
+def test_load_missing_files_raises(tmp_path):
+    with pytest.raises(IndexNotBuiltError):
+        VectorIndex.load(tmp_path / "index.faiss", tmp_path / "ids.json")
+</file>
+
+<file path="backend/Dockerfile">
+# Single-stage build: the frontend is plain HTML/CSS/JS with no bundler, so
+# there's no separate frontend build stage to run.
+FROM python:3.11-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# torch and faiss each bundle their own OpenMP runtime; see
+# backend/app/search.py for why both of these are required at runtime.
+ENV PYTHONUNBUFFERED=1 \
+    KMP_DUPLICATE_LIB_OK=TRUE \
+    OMP_NUM_THREADS=1 \
+    HF_HOME=/app/.cache/huggingface
+
+# Bake the CLIP weights into the image at a fixed, known cache path so the
+# container never needs network access to download them on startup.
+RUN mkdir -p "$HF_HOME" && \
+    python -c "import open_clip; open_clip.create_model_and_transforms('ViT-B-32', pretrained='laion2b_s34b_b79k')"
+
+COPY backend/app ./backend/app
+COPY frontend ./frontend
+
+RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
+USER appuser
+
+EXPOSE 5000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/health').status==200 else 1)"
+
+CMD ["uvicorn", "backend.app.main:app", "--app-dir", "/app", "--host", "0.0.0.0", "--port", "5000"]
+</file>
+
+<file path="docs/STUDENT_GUIDE.md">
+# Hướng dẫn dùng hệ thống tìm ảnh (1 trang)
+
+## Trình duyệt
+
+Dùng **Chrome, Firefox hoặc Edge**. Hệ thống **không chạy trên Safari**
+(do DRES không hỗ trợ Safari).
+
+## Đăng nhập
+
+Vào địa chỉ do giảng viên cung cấp, đăng nhập bằng **đúng tài khoản DRES**
+của bạn (tên đăng nhập + mật khẩu).
+
+## Tìm ảnh
+
+1. Gõ mô tả bằng tiếng Anh vào ô tìm kiếm (ví dụ: `a red bus near a river`).
+2. Nhấn **Tìm**. Kết quả hiện ra dạng lưới ảnh nhỏ, xếp theo độ liên quan
+   giảm dần.
+3. Nhấn vào một ảnh để xem phóng to.
+
+## Submit
+
+1. Trong khung xem phóng to, nhấn **Submit ảnh này**.
+2. Xác nhận trong hộp thoại -- **đọc kỹ trước khi xác nhận**: mỗi lần submit
+   có thể bị trừ điểm nếu sai, tuỳ cách chấm của task.
+3. Kết quả hiện ngay: **ĐÚNG / SAI / ĐANG CHỜ CHẤM / BỊ TỪ CHỐI / LỖI**.
+
+## Thanh trạng thái (trên cùng)
+
+- Tên task hiện tại và đồng hồ đếm ngược.
+- Khi **chưa có task đang chạy**, ô tìm kiếm và nút submit sẽ bị khoá --
+  đây là bình thường, không phải lỗi.
+
+## Nếu gặp lỗi
+
+- **"Phiên đã hết hạn"**: đăng nhập lại.
+- **Mất kết nối / không tìm được**: tải lại trang (truy vấn và kết quả gần
+  nhất của bạn sẽ được giữ lại).
+- Nếu vẫn lỗi, báo ngay cho trợ giảng, kèm thời điểm xảy ra lỗi.
+
+## Lưu ý
+
+- Chỉ nên submit khi bạn **chắc chắn** đây là ảnh đúng.
+- Đừng bấm submit nhiều lần liên tiếp cho cùng một ảnh.
+</file>
+
+<file path="frontend/app.js">
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  // Views & header
+  const statusbar = $("statusbar");
+  const taskNameEl = $("task-name");
+  const toggleQaBtn = $("toggle-qa-btn");
+  const userNameEl = $("user-name");
+  const logoutBtn = $("logout-btn");
+
+  const loginView = $("login-view");
+  const loginForm = $("login-form");
+  const loginError = $("login-error");
+
+  const searchView = $("search-view");
+  const searchForm = $("search-form");
+  const queryInput = $("query-input");
+  const kSelect = $("k-select");
+  const historyBar = $("query-history");
+  const searchMeta = $("search-meta");
+  const resultsGrid = $("results-grid");
+
+  // QA floating panel
+  const qaView = $("qa-view");
+  const closeQaBtn = $("close-qa-btn");
+  const qaForm = $("qa-form");
+  const qaAnswer = $("qa-answer");
+  const qaSubmitBtn = $("qa-submit-btn");
+  const qaSubmitResult = $("qa-submit-result");
+
+  // Lightbox & confirm dialog
+  const lightbox = $("lightbox");
+  const lightboxImg = $("lightbox-img");
+  const lightboxId = $("lightbox-id");
+  const lightboxMeta = $("lightbox-meta");
+  const submitBtn = $("submit-btn");
+  const neighborsBtn = $("neighbors-btn");
+  const similarBtn = $("similar-btn");
+  const closeLightboxBtn = $("close-lightbox-btn");
+  const submitResult = $("submit-result");
+
+  const confirmDialog = $("confirm-dialog");
+  const confirmYes = $("confirm-yes");
+  const confirmNo = $("confirm-no");
+
+  // State
+  let currentTaskGroup = null;
+  let currentTaskName = null;
+  let currentImageId = null;
+  let taskPollTimer = null;
+  let countdownTimer = null;
+  let taskDeadlineMs = null;
+  let qaHiddenByUser = false;
+  let queryHistory = [];
+
+  // Search context for submission logging
+  let lastQuery = "";
+  let lastTranslatedQuery = "";
+  let lastSourceMode = "search";
+  let lastResults = [];
+
+  const STORAGE_KEY_RESULTS = "castle5000_last_results_v1";
+  const STORAGE_KEY_HISTORY = "castle5000_query_history_v1";
+
+  function loadHistory() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_HISTORY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) queryHistory = parsed.slice(0, 6);
+      }
+    } catch (_) {}
+    renderHistory();
+  }
+
+  function saveHistory(q) {
+    const clean = (q || "").trim();
+    if (!clean) return;
+    queryHistory = [clean, ...queryHistory.filter((item) => item !== clean)].slice(0, 6);
+    try {
+      localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(queryHistory));
+    } catch (_) {}
+    renderHistory();
+  }
+
+  function renderHistory() {
+    if (!historyBar) return;
+    historyBar.innerHTML = "";
+    if (!queryHistory.length) {
+      historyBar.hidden = true;
+      return;
+    }
+    historyBar.hidden = false;
+    const label = document.createElement("span");
+    label.className = "history-label";
+    label.textContent = "Gần đây:";
+    historyBar.appendChild(label);
+
+    queryHistory.forEach((q) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "history-chip";
+      chip.textContent = q;
+      chip.addEventListener("click", () => {
+        queryInput.value = q;
+        runSearch(q);
+      });
+      historyBar.appendChild(chip);
+    });
+  }
+
+  function persistResultsState() {
+    try {
+      sessionStorage.setItem(
+        STORAGE_KEY_RESULTS,
+        JSON.stringify({
+          query: lastQuery,
+          translated_query: lastTranslatedQuery,
+          source_mode: lastSourceMode,
+          results: lastResults,
+        })
+      );
+    } catch (_) {}
+  }
+
+  function restoreResultsState() {
+    try {
+      const raw = sessionStorage.getItem(STORAGE_KEY_RESULTS);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (saved && Array.isArray(saved.results) && saved.results.length > 0) {
+        lastQuery = saved.query || "";
+        lastTranslatedQuery = saved.translated_query || "";
+        lastSourceMode = "restored";
+        lastResults = saved.results;
+        if (lastQuery) queryInput.value = lastQuery;
+        renderResults(lastResults, null, lastTranslatedQuery);
+      }
+    } catch (_) {}
+  }
+
+  async function apiFetch(url, options = {}) {
+    const res = await fetch(url, {
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        ...(options.headers || {}),
+      },
+      ...options,
+    });
+
+    if (res.status === 401 && url !== "/api/login") {
+      showLogin("Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.");
+      throw new Error("unauthorized");
+    }
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = data.message || `Lỗi máy chủ (${res.status})`;
+      throw new Error(msg);
+    }
+    return data;
+  }
+
+  function normalizeTaskGroup(task) {
+    if (!task || !task.running) return null;
+    const group = (task.task_group || "").toUpperCase().trim();
+    const type = (task.task_type || "").toUpperCase().trim();
+
+    if (
+      group.startsWith("QA") ||
+      group.includes("QA") ||
+      type.includes("QA") ||
+      type.includes("QUESTION")
+    ) {
+      return "QA";
+    }
+    if (
+      group.startsWith("KIS") ||
+      group.includes("KIS") ||
+      type.includes("KNOWN-ITEM") ||
+      type.includes("KNOWN_ITEM") ||
+      type.includes("KNOWN ITEM") ||
+      type === "VISUAL"
+    ) {
+      return "KIS";
+    }
+    return group || "KIS";
+  }
+
+  function updateTaskUI(task) {
+    const newGroup = normalizeTaskGroup(task);
+    const newName = task && task.running ? task.name || "Task đang chạy" : null;
+
+    if (newName !== currentTaskName || newGroup !== currentTaskGroup) {
+      currentTaskName = newName;
+      currentTaskGroup = newGroup;
+      qaHiddenByUser = false;
+      qaSubmitResult.textContent = "";
+      if (task && task.running && typeof task.duration_s === "number") {
+        taskDeadlineMs = Date.now() + task.duration_s * 1000;
+      } else {
+        taskDeadlineMs = null;
+      }
+    }
+
+    if (!task || !task.running) {
+      taskNameEl.textContent = "Chưa có task đang chạy";
+      if (toggleQaBtn) toggleQaBtn.hidden = true;
+      if (qaView) qaView.hidden = true;
+      if (submitBtn) submitBtn.disabled = true;
+      return;
+    }
+
+    const timeText = formatRemainingTime();
+    taskNameEl.textContent = `${currentTaskName} (${currentTaskGroup})${timeText}`;
+
+    const isQA = currentTaskGroup === "QA";
+    const isKIS = currentTaskGroup === "KIS";
+
+    if (toggleQaBtn) {
+      toggleQaBtn.hidden = !isQA;
+    }
+    if (qaView) {
+      qaView.hidden = !isQA || qaHiddenByUser;
+    }
+    if (submitBtn) {
+      submitBtn.disabled = !isKIS;
+      submitBtn.title = isKIS ? "" : "Chỉ nộp ảnh khi task hiện tại là KIS";
+    }
+  }
+
+  function formatRemainingTime() {
+    if (!taskDeadlineMs) return "";
+    const remainSec = Math.max(0, Math.floor((taskDeadlineMs - Date.now()) / 1000));
+    const m = Math.floor(remainSec / 60);
+    const s = remainSec % 60;
+    return ` • ~${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  async function pollTask() {
+    try {
+      const task = await apiFetch("/api/task", { method: "GET" });
+      updateTaskUI(task);
+    } catch (_) {}
+  }
+
+  function startPolling() {
+    stopPolling();
+    pollTask();
+    taskPollTimer = setInterval(pollTask, 4000);
+    countdownTimer = setInterval(() => {
+      if (currentTaskName && currentTaskGroup) {
+        taskNameEl.textContent = `${currentTaskName} (${currentTaskGroup})${formatRemainingTime()}`;
+      }
+    }, 1000);
+  }
+
+  function stopPolling() {
+    if (taskPollTimer) clearInterval(taskPollTimer);
+    if (countdownTimer) clearInterval(countdownTimer);
+    taskPollTimer = null;
+    countdownTimer = null;
+  }
+
+  function showLogin(errorMsg = "") {
+    stopPolling();
+    statusbar.hidden = true;
+    searchView.hidden = true;
+    if (qaView) qaView.hidden = true;
+    lightbox.hidden = true;
+    confirmDialog.hidden = true;
+    loginView.hidden = false;
+
+    if (errorMsg) {
+      loginError.textContent = errorMsg;
+      loginError.hidden = false;
+    } else {
+      loginError.hidden = true;
+    }
+  }
+
+  function showApp(user) {
+    loginView.hidden = true;
+    loginError.hidden = true;
+    statusbar.hidden = false;
+    searchView.hidden = false;
+    userNameEl.textContent = user.username || "";
+    loadHistory();
+    restoreResultsState();
+    startPolling();
+  }
+
+  function renderResults(results, tookMs = null, translatedQuery = null) {
+    resultsGrid.innerHTML = "";
+    const metaParts = [];
+    if (translatedQuery) {
+      metaParts.push(`Dịch EN: "${translatedQuery}"`);
+    }
+    metaParts.push(`${results.length} kết quả`);
+    if (tookMs !== null) {
+      metaParts.push(`${tookMs} ms`);
+    }
+    searchMeta.textContent = metaParts.join(" • ");
+
+    results.forEach((item, index) => {
+      const card = document.createElement("div");
+      card.className = "thumb";
+
+      const rankBadge = document.createElement("span");
+      rankBadge.className = "thumb-rank";
+      rankBadge.textContent = `#${index + 1}`;
+
+      const img = document.createElement("img");
+      img.src = item.thumb;
+      img.alt = item.id;
+      img.loading = "lazy";
+      img.addEventListener("click", () => openLightbox(item.id));
+
+      const idLabel = document.createElement("span");
+      idLabel.className = "thumb-id";
+      idLabel.textContent = `${item.id} (${Number(item.score).toFixed(3)})`;
+
+      card.appendChild(rankBadge);
+      card.appendChild(img);
+      card.appendChild(idLabel);
+      resultsGrid.appendChild(card);
+    });
+  }
+
+  async function runSearch(query) {
+    const k = kSelect ? Number(kSelect.value) || 100 : 100;
+    searchMeta.textContent = "Đang tìm kiếm...";
+    try {
+      const data = await apiFetch("/api/search", {
+        method: "POST",
+        body: JSON.stringify({ query, k }),
+      });
+      lastQuery = query;
+      lastTranslatedQuery = data.translated_query || "";
+      lastSourceMode = "search";
+      lastResults = data.results || [];
+      saveHistory(query);
+      persistResultsState();
+      renderResults(lastResults, data.took_ms, lastTranslatedQuery);
+    } catch (err) {
+      searchMeta.textContent = `Lỗi tìm kiếm: ${err.message}`;
+    }
+  }
+
+  async function loadNeighbors(imageId) {
+    closeLightbox();
+    searchMeta.textContent = `Đang tải khung hình liền kề của ${imageId}...`;
+    try {
+      const data = await apiFetch(`/api/neighbors/${encodeURIComponent(imageId)}?radius=18`, {
+        method: "GET",
+      });
+      lastSourceMode = `neighbors:${imageId}`;
+      lastResults = data.results || [];
+      persistResultsState();
+      renderResults(lastResults, data.took_ms, data.translated_query);
+    } catch (err) {
+      searchMeta.textContent = `Lỗi tải khung hình liền kề: ${err.message}`;
+    }
+  }
+
+  async function loadSimilar(imageId) {
+    closeLightbox();
+    searchMeta.textContent = `Đang tìm ảnh tương tự với ${imageId}...`;
+    try {
+      const data = await apiFetch(`/api/similar/${encodeURIComponent(imageId)}?k=60`, {
+        method: "GET",
+      });
+      lastSourceMode = `similar:${imageId}`;
+      lastResults = data.results || [];
+      persistResultsState();
+      renderResults(lastResults, data.took_ms, data.translated_query);
+    } catch (err) {
+      searchMeta.textContent = `Lỗi tìm ảnh tương tự: ${err.message}`;
+    }
+  }
+
+  async function openLightbox(imageId) {
+    currentImageId = imageId;
+    submitResult.textContent = "";
+    lightboxId.textContent = imageId;
+    lightboxMeta.innerHTML = "<p>Đang tải thông tin ảnh...</p>";
+    lightboxImg.src = `/images/${encodeURIComponent(imageId)}`;
+    lightboxImg.onerror = () => {
+      lightboxImg.onerror = null;
+      lightboxImg.src = `/thumbs/${encodeURIComponent(imageId)}`;
+    };
+
+    const isKIS = currentTaskGroup === "KIS";
+    submitBtn.disabled = !isKIS;
+    submitBtn.title = isKIS ? "" : "Chỉ nộp ảnh khi task hiện tại là KIS";
+
+    lightbox.hidden = false;
+
+    try {
+      const meta = await apiFetch(`/api/metadata/${encodeURIComponent(imageId)}`, {
+        method: "GET",
+      });
+      const classesText =
+        meta.classes && meta.classes.length ? meta.classes.join(", ") : "Không có";
+      lightboxMeta.innerHTML = `
+        <p><strong>Thời điểm:</strong> ${meta.day || ""} • Giờ ${meta.hour || ""} • Frame ${meta.frame || ""}</p>
+        <p><strong>Lớp đối tượng:</strong> ${classesText}</p>
+        <p><strong>Mô tả:</strong> ${meta.description || "Không có"}</p>
+      `;
+    } catch (_) {
+      lightboxMeta.innerHTML = "<p>Không có metadata bổ sung cho ảnh này.</p>";
+    }
+  }
+
+  function closeLightbox() {
+    lightbox.hidden = true;
+    confirmDialog.hidden = true;
+    currentImageId = null;
+  }
+
+  // Event listeners
+  loginForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    loginError.hidden = true;
+    const username = $("username").value.trim();
+    const password = $("password").value;
+
+    try {
+      const user = await apiFetch("/api/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+      });
+      $("password").value = "";
+      showApp(user);
+    } catch (err) {
+      loginError.textContent = err.message;
+      loginError.hidden = false;
+    }
+  });
+
+  logoutBtn.addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/logout", { method: "POST" });
+    } catch (_) {}
+    showLogin();
+  });
+
+  searchForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const q = queryInput.value.trim();
+    if (q) runSearch(q);
+  });
+
+  if (toggleQaBtn) {
+    toggleQaBtn.addEventListener("click", () => {
+      if (!qaView) return;
+      qaHiddenByUser = !qaView.hidden;
+      qaView.hidden = qaHiddenByUser;
+    });
+  }
+
+  if (closeQaBtn) {
+    closeQaBtn.addEventListener("click", () => {
+      qaHiddenByUser = true;
+      if (qaView) qaView.hidden = true;
+    });
+  }
+
+  if (qaForm) {
+    qaForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = qaAnswer.value.trim();
+      if (!text) return;
+
+      qaSubmitBtn.disabled = true;
+      qaSubmitResult.textContent = "Đang gửi câu trả lời...";
+      qaSubmitResult.style.color = "var(--muted)";
+
+      const topIds = lastResults.slice(0, 10).map((r) => r.id);
+
+      try {
+        const res = await apiFetch("/api/submit-text", {
+          method: "POST",
+          body: JSON.stringify({
+            text,
+            query: lastQuery,
+            translated_query: lastTranslatedQuery,
+            top_ids: topIds,
+          }),
+        });
+        const isCorrect = res.verdict === "correct";
+        qaSubmitResult.textContent = isCorrect
+          ? `Kết quả: ĐÚNG (${res.message})`
+          : `Kết quả: ${res.verdict.toUpperCase()} (${res.message})`;
+        qaSubmitResult.style.color = isCorrect ? "var(--ok)" : "var(--danger)";
+      } catch (err) {
+        qaSubmitResult.textContent = `Lỗi nộp bài: ${err.message}`;
+        qaSubmitResult.style.color = "var(--danger)";
+      } finally {
+        qaSubmitBtn.disabled = false;
+      }
+    });
+  }
+
+  submitBtn.addEventListener("click", () => {
+    if (!currentImageId || currentTaskGroup !== "KIS") return;
+    confirmDialog.hidden = false;
+  });
+
+  confirmNo.addEventListener("click", () => {
+    confirmDialog.hidden = true;
+  });
+
+  confirmYes.addEventListener("click", async () => {
+    confirmDialog.hidden = true;
+    if (!currentImageId) return;
+
+    const targetId = currentImageId;
+    submitBtn.disabled = true;
+    submitResult.textContent = "Đang gửi ảnh lên DRES...";
+    submitResult.style.color = "var(--muted)";
+
+    const idx = lastResults.findIndex((r) => r.id === targetId);
+    const rank = idx >= 0 ? idx + 1 : null;
+    const score = idx >= 0 ? lastResults[idx].score : null;
+    const topIds = lastResults.slice(0, 10).map((r) => r.id);
+
+    try {
+      const res = await apiFetch("/api/submit", {
+        method: "POST",
+        body: JSON.stringify({
+          id: targetId,
+          query: lastQuery,
+          translated_query: lastTranslatedQuery,
+          rank,
+          score,
+          source_mode: lastSourceMode,
+          top_ids: topIds,
+        }),
+      });
+
+      const isCorrect = res.verdict === "correct";
+      const rankLabel = rank ? ` • Hạng #${rank}` : "";
+      submitResult.textContent = isCorrect
+        ? `Kết quả: ĐÚNG (${res.message})${rankLabel}`
+        : `Kết quả: ${res.verdict.toUpperCase()} (${res.message})${rankLabel}`;
+      submitResult.style.color = isCorrect ? "var(--ok)" : "var(--danger)";
+
+      document.querySelectorAll("#results-grid img").forEach((imgEl) => {
+        if (imgEl.alt === targetId) {
+          imgEl.classList.add("submitted");
+        }
+      });
+    } catch (err) {
+      submitResult.textContent = `Lỗi nộp bài: ${err.message}`;
+      submitResult.style.color = "var(--danger)";
+    } finally {
+      submitBtn.disabled = currentTaskGroup !== "KIS";
+    }
+  });
+
+  if (neighborsBtn) {
+    neighborsBtn.addEventListener("click", () => {
+      if (currentImageId) loadNeighbors(currentImageId);
+    });
+  }
+
+  if (similarBtn) {
+    similarBtn.addEventListener("click", () => {
+      if (currentImageId) loadSimilar(currentImageId);
+    });
+  }
+
+  closeLightboxBtn.addEventListener("click", closeLightbox);
+
+  lightbox.addEventListener("click", (e) => {
+    if (e.target === lightbox) closeLightbox();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (lightbox.hidden) return;
+    if (e.key === "Escape") {
+      if (!confirmDialog.hidden) {
+        confirmDialog.hidden = true;
+      } else {
+        closeLightbox();
+      }
+      return;
+    }
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      const imgs = Array.from(document.querySelectorAll("#results-grid img"));
+      const idx = imgs.findIndex((el) => el.alt === currentImageId);
+      if (idx === -1) return;
+      const nextIdx =
+        e.key === "ArrowRight"
+          ? Math.min(imgs.length - 1, idx + 1)
+          : Math.max(0, idx - 1);
+      if (nextIdx !== idx) {
+        openLightbox(imgs[nextIdx].alt);
+      }
+    }
+  });
+
+  // Initial session check
+  (async () => {
+    try {
+      const user = await apiFetch("/api/me", { method: "GET" });
+      showApp(user);
+    } catch (_) {
+      showLogin();
+    }
+  })();
+})();
+</file>
+
+<file path="frontend/index.html">
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Castle5000 Retrieval</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+
+<body>
+  <header class="statusbar" id="statusbar" hidden>
+    <span id="task-name">Chưa có task đang chạy</span>
+    <button id="toggle-qa-btn" type="button" hidden>Khung trả lời QA</button>
+    <span class="spacer"></span>
+    <span id="user-name"></span>
+    <button id="logout-btn">Đăng xuất</button>
+  </header>
+
+  <main>
+    <!-- LOGIN -->
+    <section id="login-view">
+      <form id="login-form">
+        <h1>Castle5000 Retrieval</h1>
+
+        <label>
+          Tên đăng nhập (DRES)
+          <input
+            type="text"
+            id="username"
+            autocomplete="username"
+            required
+          />
+        </label>
+
+        <label>
+          Mật khẩu
+          <input
+            type="password"
+            id="password"
+            autocomplete="current-password"
+            required
+          />
+        </label>
+
+        <button type="submit">Đăng nhập</button>
+
+        <p class="error" id="login-error" hidden></p>
+      </form>
+    </section>
+
+    <!-- KIS & QA: IMAGE SEARCH -->
+    <section id="search-view" hidden>
+      <form id="search-form">
+        <input
+          type="text"
+          id="query-input"
+          placeholder="Nhập mô tả tiếng Việt hoặc tiếng Anh (vd: người đàn ông nấu ăn trong bếp)"
+          maxlength="300"
+          required
+        />
+
+        <select id="k-select" title="Số lượng kết quả hiển thị">
+          <option value="50">Top 50</option>
+          <option value="100" selected>Top 100</option>
+        </select>
+
+        <button type="submit">Tìm</button>
+      </form>
+
+      <div id="query-history" class="history-bar" hidden></div>
+
+      <p id="search-meta"></p>
+
+      <div id="results-grid" class="grid"></div>
+    </section>
+
+    <!-- QA: FLOATING TEXT ANSWER -->
+    <section id="qa-view" class="view qa-floating" hidden>
+      <div class="qa-panel">
+        <div class="qa-header">
+          <h2>Question & Answer</h2>
+          <button id="close-qa-btn" type="button" title="Ẩn khung trả lời">Ẩn</button>
+        </div>
+
+        <p class="qa-instruction">
+          Xem câu hỏi trên DRES Viewer của ban tổ chức,
+          sau đó nhập câu trả lời ngắn gọn vào ô bên dưới.
+        </p>
+
+        <form id="qa-form">
+          <label for="qa-answer">Câu trả lời</label>
+
+          <textarea
+            id="qa-answer"
+            rows="4"
+            maxlength="10000"
+            placeholder="Ví dụ: 3, red..."
+            required
+          ></textarea>
+
+          <button id="qa-submit-btn" type="submit">
+            Gửi câu trả lời
+          </button>
+        </form>
+
+        <p id="qa-submit-result" role="status"></p>
+      </div>
+    </section>
+  </main>
+
+  <!-- IMAGE LIGHTBOX -->
+  <div id="lightbox" class="lightbox" hidden>
+    <div class="lightbox-content">
+      <img id="lightbox-img" alt="" />
+
+      <p id="lightbox-id" class="lightbox-id"></p>
+
+      <div id="lightbox-meta" class="lightbox-meta"></div>
+
+      <div class="lightbox-actions">
+        <button id="submit-btn" type="button">Submit ảnh này</button>
+        <button id="neighbors-btn" type="button">Khung hình liền kề</button>
+        <button id="similar-btn" type="button">Ảnh tương tự</button>
+        <button id="close-lightbox-btn" type="button">Đóng</button>
+      </div>
+
+      <p id="submit-result"></p>
+    </div>
+  </div>
+
+  <!-- CONFIRM SUBMISSION -->
+  <div id="confirm-dialog" class="dialog" hidden>
+    <div class="dialog-content">
+      <p>
+        Bạn chắc chắn muốn submit ảnh này lên DRES?
+        Submit sai có thể bị trừ điểm.
+      </p>
+
+      <button id="confirm-yes">Submit</button>
+      <button id="confirm-no">Huỷ</button>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
+</file>
+
+<file path="frontend/style.css">
+:root {
+  --bg: #0f1115;
+  --panel: #1a1d24;
+  --border: #2a2e37;
+  --text: #e7e9ee;
+  --muted: #9aa1ad;
+  --accent: #4f8cff;
+  --danger: #ff5c5c;
+  --ok: #4caf50;
+}
+
+* { box-sizing: border-box; }
+
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+main {
+  max-width: min(1800px, 96vw);
+  margin: 0 auto;
+  padding: clamp(12px, 2vw, 24px);
+}
+
+.statusbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px clamp(12px, 2vw, 24px);
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.statusbar .spacer { flex: 1; }
+
+#task-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+#toggle-qa-btn {
+  padding: 6px 12px;
+  font-size: 13px;
+  background: var(--accent);
+  color: #ffffff;
+}
+
+#login-view {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  padding: 24px;
+}
+
+#login-form {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 24px;
+  width: min(360px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; color: var(--muted); }
+
+input, select {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  color: var(--text);
+  font-size: 15px;
+}
+
+button {
+  background: var(--accent);
+  border: none;
+  border-radius: 8px;
+  padding: 10px 16px;
+  color: white;
+  font-size: 15px;
+  cursor: pointer;
+}
+
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.error { color: var(--danger); font-size: 14px; }
+
+#search-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+#query-input { flex: 1; min-width: 220px; }
+
+.history-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.history-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.history-chip {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+
+.history-chip:hover {
+  border-color: var(--accent);
+}
+
+#search-meta { color: var(--muted); font-size: 13px; margin: 4px 0 16px; }
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  width: 100%;
+}
+
+.thumb {
+  position: relative;
+  min-width: 0;
+}
+
+.thumb img {
+  display: block;
+  width: 100%;
+  height: 240px;
+  object-fit: contain;
+  background: #f3f4f6;
+  cursor: pointer;
+  border-radius: 8px;
+}
+
+@media (max-width: 900px) {
+  .grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 480px) {
+  .grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.thumb img.submitted { border: 2px solid var(--ok); }
+
+.thumb-rank {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(15, 17, 21, 0.78);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.thumb-id {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: 4px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.68);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.lightbox {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.7);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 20;
+}
+
+.dialog {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 30;
+}
+
+.lightbox-content, .dialog-content {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  max-width: 90vw;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: center;
+}
+
+.lightbox-content img {
+  max-width: 100%;
+  max-height: 56vh;
+  border-radius: 8px;
+}
+
+.lightbox-id {
+  margin: 0;
+  font-size: 13px;
+  font-weight: bold;
+  color: var(--text);
+}
+
+.lightbox-meta {
+  align-self: stretch;
+  width: 100%;
+  max-width: 560px;
+  min-height: 64px;
+  max-height: 22vh;
+  overflow-y: auto;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  text-align: left;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.lightbox-meta p { margin: 4px 0; }
+.lightbox-meta strong { color: var(--text); }
+
+.lightbox-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+
+#neighbors-btn, #similar-btn { background: #2b3548; }
+#close-lightbox-btn, #confirm-no { background: var(--border); }
+#submit-result:not(:empty) { font-weight: bold; }
+
+/* =========================================================
+   QA FLOATING PANEL
+   ========================================================= */
+
+.qa-floating {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  width: min(380px, calc(100vw - 32px));
+  z-index: 15;
+}
+
+.qa-panel {
+  width: 100%;
+  margin: 0;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+}
+
+.qa-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.qa-header h2 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--text);
+}
+
+#close-qa-btn {
+  padding: 4px 10px;
+  font-size: 13px;
+  background: var(--border);
+  color: var(--text);
+}
+
+.qa-instruction {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+  margin: 0 0 12px;
+}
+
+#qa-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#qa-answer {
+  width: 100%;
+  min-height: 84px;
+  padding: 10px;
+  resize: vertical;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 14px;
+}
+
+#qa-submit-btn {
+  width: 100%;
+}
+
+#qa-submit-result {
+  margin: 10px 0 0;
+  font-size: 13px;
+}
+
+#qa-submit-result:not(:empty) {
+  font-weight: bold;
+}
+
+@media (max-width: 480px) {
+  .statusbar { gap: 6px 10px; font-size: 14px; }
+  #login-form { padding: 16px; }
+  .lightbox-content, .dialog-content { padding: 12px; gap: 8px; }
+  .qa-floating { right: 12px; bottom: 12px; width: calc(100vw - 24px); }
+}
+</file>
+
+<file path="tools/__init__.py">
+
+</file>
+
+<file path="tools/build_index.py">
+#!/usr/bin/env python3
+"""Offline pipeline: images -> CLIP embeddings -> FAISS index + ids.json + thumbnails.
+
+Usage:
+    # Full build (base index + thumbnails):
+    python tools/build_index.py --images-dir /path/to/Castle_5000 --out-dir data
+
+    # Build 2nd-stage rerank embeddings only (keeps existing index.faiss & thumbs/):
+    python tools/build_index.py --images-dir /path/to/Castle_5000 --out-dir data --rerank-only
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+import faiss
+import numpy as np
+import open_clip
+import torch
+from PIL import Image
+
+faiss.omp_set_num_threads(1)
+torch.set_num_threads(1)
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--images-dir", required=True, type=Path)
+    p.add_argument("--out-dir", default=Path("data"), type=Path)
+    p.add_argument("--model", default="ViT-B-32")
+    p.add_argument("--pretrained", default="laion2b_s34b_b79k")
+    p.add_argument("--rerank-only", action="store_true", help="Only build data/embeddings_rerank.npy")
+    p.add_argument("--rerank-model", default="ViT-L-14")
+    p.add_argument("--rerank-pretrained", default="laion2b_s32b_b82k")
+    p.add_argument("--batch-size", default=64, type=int)
+    p.add_argument("--thumb-size", default=320, type=int, help="long edge, px")
+    p.add_argument("--device", default=None, help="cpu | mps | cuda (default: auto)")
+    p.add_argument(
+        "--expected-count",
+        default=5000,
+        type=int,
+        help="warn (not fail) if the number of images differs",
+    )
+    return p.parse_args()
+
+
+def pick_device(requested: str | None) -> str:
+    if requested:
+        return requested
+    if torch.backends.mps.is_available():
+        return "mps"
+    if torch.cuda.is_available():
+        return "cuda"
+    return "cpu"
+
+
+def make_thumbnail(src_path: Path, dst_path: Path, long_edge: int) -> None:
+    with Image.open(src_path) as im:
+        im = im.convert("RGB")
+        w, h = im.size
+        scale = long_edge / max(w, h)
+        if scale < 1:
+            im = im.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        im.save(dst_path, format="JPEG", quality=85, optimize=True)
+
+
+def build_rerank_embeddings(args: argparse.Namespace, device: str) -> int:
+    out_dir: Path = args.out_dir
+    ids_path = out_dir / "ids.json"
+    if not ids_path.exists():
+        print(f"ERROR: {ids_path} not found. Run full build first.", file=sys.stderr)
+        return 1
+
+    ids: list[str] = json.loads(ids_path.read_text(encoding="utf-8"))
+    print(f"Loading rerank model {args.rerank_model} ({args.rerank_pretrained}) on {device} ...")
+    model, _, preprocess = open_clip.create_model_and_transforms(
+        args.rerank_model, pretrained=args.rerank_pretrained, device=device
+    )
+    model.eval()
+
+    embeddings: list[np.ndarray] = []
+    batch_imgs: list[torch.Tensor] = []
+    t0 = time.time()
+
+    def flush_batch() -> None:
+        if not batch_imgs:
+            return
+        batch = torch.stack(batch_imgs).to(device)
+        with torch.no_grad():
+            feats = model.encode_image(batch)
+            feats = feats / feats.norm(dim=-1, keepdim=True)
+        embeddings.append(feats.cpu().numpy().astype("float32"))
+        batch_imgs.clear()
+
+    for i, img_name in enumerate(ids, 1):
+        img_path = args.images_dir / img_name
+        with Image.open(img_path) as im:
+            tensor = preprocess(im.convert("RGB"))
+        batch_imgs.append(tensor)
+        if len(batch_imgs) >= args.batch_size:
+            flush_batch()
+        if i % 500 == 0 or i == len(ids):
+            print(f"  [rerank] {i}/{len(ids)} encoded")
+
+    flush_batch()
+    matrix = np.concatenate(embeddings, axis=0)
+    out_file = out_dir / "embeddings_rerank.npy"
+    np.save(out_file, matrix)
+    print(f"Saved {out_file} shape={matrix.shape} in {round(time.time() - t0, 1)}s")
+    return 0
+
+
+def main() -> int:
+    args = parse_args()
+
+    images_dir: Path = args.images_dir
+    if not images_dir.is_dir():
+        print(f"ERROR: images dir not found: {images_dir}", file=sys.stderr)
+        return 1
+
+    device = pick_device(args.device)
+
+    if args.rerank_only:
+        return build_rerank_embeddings(args, device)
+
+    files = sorted(
+        p for p in images_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+    )
+    if not files:
+        print(f"ERROR: no images found under {images_dir}", file=sys.stderr)
+        return 1
+
+    if len(files) != args.expected_count:
+        print(
+            f"WARNING: found {len(files)} images, expected {args.expected_count}. Continuing.",
+            file=sys.stderr,
+        )
+
+    print(f"Loading {args.model} ({args.pretrained}) on {device} ...")
+    model, _, preprocess = open_clip.create_model_and_transforms(
+        args.model, pretrained=args.pretrained, device=device
+    )
+    model.eval()
+
+    out_dir: Path = args.out_dir
+    thumbs_dir = out_dir / "thumbs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    thumbs_dir.mkdir(parents=True, exist_ok=True)
+
+    ids: list[str] = []
+    embeddings: list[np.ndarray] = []
+    errors: list[tuple[str, str]] = []
+
+    t0 = time.time()
+    batch_imgs: list[torch.Tensor] = []
+    batch_ids: list[str] = []
+
+    def flush_batch() -> None:
+        if not batch_imgs:
+            return
+        batch = torch.stack(batch_imgs).to(device)
+        with torch.no_grad():
+            feats = model.encode_image(batch)
+            feats = feats / feats.norm(dim=-1, keepdim=True)
+        embeddings.append(feats.cpu().numpy().astype("float32"))
+        ids.extend(batch_ids)
+        batch_imgs.clear()
+        batch_ids.clear()
+
+    for i, path in enumerate(files, 1):
+        try:
+            with Image.open(path) as im:
+                im = im.convert("RGB")
+                tensor = preprocess(im)
+            make_thumbnail(path, thumbs_dir / path.name, args.thumb_size)
+        except Exception as exc:  # noqa: BLE001
+            errors.append((path.name, str(exc)))
+            continue
+
+        batch_imgs.append(tensor)
+        batch_ids.append(path.name)
+        if len(batch_imgs) >= args.batch_size:
+            flush_batch()
+
+        if i % 500 == 0 or i == len(files):
+            print(f"  {i}/{len(files)} processed ({len(errors)} errors)")
+
+    flush_batch()
+
+    if not embeddings:
+        print("ERROR: no embeddings produced", file=sys.stderr)
+        return 1
+
+    matrix = np.concatenate(embeddings, axis=0)
+    dim = matrix.shape[1]
+
+    index = faiss.IndexFlatIP(dim)
+    index.add(matrix)
+
+    np.save(out_dir / "embeddings.npy", matrix)
+    (out_dir / "ids.json").write_text(json.dumps(ids, ensure_ascii=False, indent=0), encoding="utf-8")
+    faiss.write_index(index, str(out_dir / "index.faiss"))
+
+    stats = {
+        "num_scanned": len(files),
+        "num_indexed": len(ids),
+        "num_errors": len(errors),
+        "errors": errors[:50],
+        "dim": dim,
+        "model": args.model,
+        "pretrained": args.pretrained,
+        "device": device,
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    (out_dir / "build_stats.json").write_text(
+        json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    print("---")
+    print(f"Scanned: {stats['num_scanned']}  Indexed: {stats['num_indexed']}  Errors: {stats['num_errors']}")
+    print(f"Index dim: {dim}  Elapsed: {stats['elapsed_s']}s")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+</file>
+
+<file path="tools/check_ids.py">
+#!/usr/bin/env python3
+"""Compare our ids.json against the media items DRES actually created.
+
+Per the technical note (section 3): the ID we index images under must match
+exactly what DRES calls the item in `mediaItemName` -- no missing items, no
+extra items, no case mismatches.
+
+Usage:
+    python tools/check_ids.py \\
+        --dres-base-url http://localhost:8080 \\
+        --username admin --password admin \\
+        --collection-name Castle5000 \\
+        --ids-path data/ids.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import sys
+from pathlib import Path
+
+import httpx
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--dres-base-url", default="http://localhost:8080")
+    p.add_argument("--username", required=True)
+    p.add_argument("--password", default=None, help="omit to be prompted")
+    p.add_argument("--collection-id", default=None)
+    p.add_argument("--collection-name", default=None)
+    p.add_argument("--ids-path", default=Path("data/ids.json"), type=Path)
+    p.add_argument("--timeout", default=10.0, type=float)
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if not args.collection_id and not args.collection_name:
+        print("ERROR: provide --collection-id or --collection-name", file=sys.stderr)
+        return 1
+
+    password = args.password or getpass.getpass("DRES password: ")
+    local_ids: list[str] = json.loads(args.ids_path.read_text())
+
+    with httpx.Client(base_url=args.dres_base_url, timeout=args.timeout) as client:
+        resp = client.post(
+            "/api/v2/login", json={"username": args.username, "password": password}
+        )
+        if resp.status_code != 200:
+            print(f"ERROR: login failed: HTTP {resp.status_code} {resp.text}", file=sys.stderr)
+            return 1
+        session_id = resp.json()["sessionId"]
+
+        collection_id = args.collection_id
+        if not collection_id:
+            resp = client.get("/api/v2/collection/list", params={"session": session_id})
+            resp.raise_for_status()
+            matches = [c for c in resp.json() if c["name"] == args.collection_name]
+            if not matches:
+                print(
+                    f"ERROR: no collection named {args.collection_name!r} on this DRES instance",
+                    file=sys.stderr,
+                )
+                return 1
+            collection_id = matches[0]["id"]
+
+        resp = client.get(
+            f"/api/v2/collection/{collection_id}", params={"session": session_id}
+        )
+        resp.raise_for_status()
+        dres_items = resp.json()["items"]
+
+    dres_names = [item["name"] for item in dres_items]
+    local_set = set(local_ids)
+    dres_set = set(dres_names)
+
+    missing = sorted(local_set - dres_set)  # we index it, DRES doesn't have it
+    extra = sorted(dres_set - local_set)  # DRES has it, we don't index it
+    case_mismatches = sorted(
+        n for n in local_set
+        if n not in dres_set and n.lower() in {d.lower() for d in dres_set}
+    )
+
+    print(f"Local ids: {len(local_set)}  DRES items: {len(dres_set)}")
+    print(f"Missing on DRES (indexed locally but not on DRES): {len(missing)}")
+    for name in missing[:20]:
+        print(f"  - {name}")
+    print(f"Extra on DRES (on DRES but not indexed locally): {len(extra)}")
+    for name in extra[:20]:
+        print(f"  - {name}")
+    print(f"Case mismatches: {len(case_mismatches)}")
+    for name in case_mismatches[:20]:
+        print(f"  - {name}")
+
+    if missing or extra or case_mismatches:
+        print("\nFAIL: ids do not match DRES media collection 1:1.", file=sys.stderr)
+        return 1
+
+    print("\nOK: ids.json matches DRES media collection exactly.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+</file>
+
+<file path="tools/generate_captions.py">
+#!/usr/bin/env python3
+"""Enrich data/metadata.csv with natural-language VLM scene captions (BLIP)."""
+
+from __future__ import annotations
+
+import csv
+import json
+import time
+from pathlib import Path
+
+import torch
+from PIL import Image
+from transformers import BlipForConditionalGeneration, BlipProcessor
+
+CSV_PATH = Path("data/metadata.csv")
+IMAGES_DIR = Path("data/images")
+MODEL_ID = "Salesforce/blip-image-captioning-base"
+BATCH_SIZE = 16
+
+
+def main() -> None:
+    if not CSV_PATH.exists():
+        raise FileNotFoundError(f"Missing {CSV_PATH}; run generate_metadata.py first.")
+
+    rows = list(csv.DictReader(CSV_PATH.open("r", encoding="utf-8")))
+    fieldnames = ["imageID", "owner", "day", "hour", "frame", "class", "class_count", "description"]
+
+    print(f"Loading VLM captioner {MODEL_ID} on CPU...")
+    processor = BlipProcessor.from_pretrained(MODEL_ID)
+    model = BlipForConditionalGeneration.from_pretrained(MODEL_ID)
+    model.eval()
+
+    t0 = time.time()
+    total = len(rows)
+
+    for start in range(0, total, BATCH_SIZE):
+        batch_rows = rows[start : start + BATCH_SIZE]
+        pil_images: list[Image.Image] = []
+        valid_positions: list[int] = []
+
+        for idx_in_batch, row in enumerate(batch_rows):
+            filename = f"{int(row['hour']):02d}_{row['frame']}.jpg"
+            img_path = IMAGES_DIR / filename
+            if img_path.exists():
+                pil_images.append(Image.open(img_path).convert("RGB"))
+                valid_positions.append(idx_in_batch)
+
+        if not pil_images:
+            continue
+
+        inputs = processor(images=pil_images, return_tensors="pt")
+        with torch.no_grad():
+            out_ids = model.generate(**inputs, max_new_tokens=36, num_beams=2)
+        captions = processor.batch_decode(out_ids, skip_special_tokens=True)
+
+        for pos, caption in zip(valid_positions, captions):
+            row = batch_rows[pos]
+            clean_cap = caption.strip().capitalize()
+            if clean_cap and not clean_cap.endswith("."):
+                clean_cap += "."
+            counts = json.loads(row["class_count"])
+            obj_summary = ", ".join(f"{v} {k}" for k, v in counts.items())
+            row["description"] = f"{clean_cap} [Objects: {obj_summary}]" if obj_summary else clean_cap
+
+        done = min(start + BATCH_SIZE, total)
+        if done % 320 == 0 or done == total:
+            print(f"  [BLIP] {done}/{total} captioned ({round(time.time() - t0, 1)}s)")
+
+    with CSV_PATH.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    print(f"Done! Updated descriptions for {total} images in {round(time.time() - t0, 1)}s")
+
+
+if __name__ == "__main__":
+    main()
+</file>
+
+<file path="tools/generate_metadata.py">
+#!/usr/bin/env python3
+"""Generate data/metadata.csv for Castle5000 using YOLOv8 object detection."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+from ultralytics import YOLO
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--images-dir", default=Path("data/images"), type=Path)
+    p.add_argument("--out-csv", default=Path("data/metadata.csv"), type=Path)
+    p.add_argument("--model", default="yolov8s.pt", help="YOLO weights (e.g. yolov8s.pt)")
+    p.add_argument("--imgsz", default=960, type=int, help="Inference size (960 catches small phones/cups)")
+    p.add_argument("--conf", default=0.25, type=float, help="Confidence threshold")
+    p.add_argument("--batch-size", default=16, type=int)
+    return p.parse_args()
+
+
+def parse_filename(stem: str) -> tuple[str, str]:
+    """Parse '08_1002' -> ('08', '1002')."""
+    if "_" in stem:
+        hour_part, frame_part = stem.split("_", 1)
+        return hour_part, frame_part
+    return "0", stem
+
+
+def build_description(counts: Counter[str]) -> str:
+    if not counts:
+        return "Indoor room view with no detected foreground objects."
+    parts = [f"{cnt} {name}" if cnt == 1 else f"{cnt} {name}s" for name, cnt in counts.most_common()]
+    return "Indoor scene containing " + ", ".join(parts) + "."
+
+
+def main() -> int:
+    args = parse_args()
+    images_dir: Path = args.images_dir
+    if not images_dir.is_dir():
+        print(f"ERROR: images dir not found: {images_dir}", file=sys.stderr)
+        return 1
+
+    files = sorted(
+        p for p in images_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+    )
+    if not files:
+        print(f"ERROR: no images found in {images_dir}", file=sys.stderr)
+        return 1
+
+    print(f"Loading YOLO model {args.model} (imgsz={args.imgsz}, conf={args.conf}) ...")
+    model = YOLO(args.model)
+    names_map: dict[int, str] = model.names
+
+    args.out_csv.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = ["imageID", "owner", "day", "hour", "frame", "class", "class_count", "description"]
+
+    t0 = time.time()
+    written = 0
+
+    with args.out_csv.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+
+        for start in range(0, len(files), args.batch_size):
+            batch_paths = files[start : start + args.batch_size]
+            results = model.predict(
+                source=[str(p) for p in batch_paths],
+                imgsz=args.imgsz,
+                conf=args.conf,
+                verbose=False,
+            )
+
+            for path, res in zip(batch_paths, results):
+                hour_str, frame_str = parse_filename(path.stem)
+                counts: Counter[str] = Counter()
+                if res.boxes is not None and res.boxes.cls is not None:
+                    for cls_id in res.boxes.cls.tolist():
+                        label = names_map.get(int(cls_id), str(int(cls_id)))
+                        counts[label] += 1
+
+                classes_sorted = [name for name, _ in counts.most_common()]
+                writer.writerow(
+                    {
+                        "imageID": f"day1_Kitchen_{int(hour_str):02d}_{frame_str}",
+                        "owner": "Kitchen",
+                        "day": "1",
+                        "hour": str(int(hour_str)),
+                        "frame": frame_str,
+                        "class": json.dumps(classes_sorted, ensure_ascii=False),
+                        "class_count": json.dumps(dict(counts), ensure_ascii=False),
+                        "description": build_description(counts),
+                    }
+                )
+                written += 1
+
+            if written % 500 == 0 or written == len(files):
+                elapsed = round(time.time() - t0, 1)
+                print(f"  [YOLO] {written}/{len(files)} images processed ({elapsed}s)")
+
+    print(f"Done! Saved {written} rows to {args.out_csv} in {round(time.time() - t0, 1)}s")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+</file>
+
+<file path="tools/loadtest.js">
+// k6 load test: 40-50 concurrent students doing login -> search -> submit.
+// Per technical note section 9, this must ultimately run against the real
+// VPS + real DRES, not just locally; this script just needs the base URL
+// changed (BASE_URL env var).
+//
+// Usage (single shared test account, fine for a local sanity check):
+//   k6 run tools/loadtest.js --env BASE_URL=http://127.0.0.1:5000 --env VUS=10 --env DURATION=1m
+//
+// Usage (one DRES account per virtual user, for the real 40-50 user test):
+//   k6 run tools/loadtest.js --env BASE_URL=https://search.tenmien.edu.vn \
+//       --env CREDS_FILE=./students.csv --env VUS=40 --env DURATION=10m
+//   # students.csv: one "username,password" per line, no header
+
+import http from "k6/http";
+import { check, sleep } from "k6";
+import { SharedArray } from "k6/data";
+
+const BASE_URL = __ENV.BASE_URL || "http://127.0.0.1:5000";
+const CREDS_FILE = __ENV.CREDS_FILE;
+
+const credentials = new SharedArray("credentials", function () {
+  if (!CREDS_FILE) {
+    return [{ username: __ENV.DRES_USERNAME || "student", password: __ENV.DRES_PASSWORD || "student" }];
+  }
+  return open(CREDS_FILE)
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [username, password] = line.split(",");
+      return { username, password };
+    });
+});
+
+export const options = {
+  scenarios: {
+    students: {
+      executor: "constant-vus",
+      vus: Number(__ENV.VUS || 40),
+      duration: __ENV.DURATION || "2m",
+    },
+  },
+  thresholds: {
+    "http_req_duration{endpoint:search}": ["p(95)<2000"],
+    "http_req_duration{endpoint:submit}": ["p(95)<2000"],
+    http_req_failed: ["rate<0.01"],
+  },
+};
+
+const QUERIES = [
+  "a stone castle wall",
+  "a red bus near a river",
+  "people walking in a square",
+  "a church with a tower",
+  "a bridge over water",
+  "a narrow cobblestone street",
+];
+
+export default function () {
+  const cred = credentials[(__VU - 1) % credentials.length];
+  const jar = http.cookieJar();
+  jar.set(BASE_URL, "ignored", "ignored"); // ensure jar is initialized per-VU
+
+  const loginRes = http.post(
+    `${BASE_URL}/api/login`,
+    JSON.stringify({ username: cred.username, password: cred.password }),
+    { headers: { "Content-Type": "application/json" }, tags: { endpoint: "login" } }
+  );
+  check(loginRes, { "login ok": (r) => r.status === 200 });
+  if (loginRes.status !== 200) {
+    sleep(5);
+    return;
+  }
+
+  sleep(1 + Math.random() * 2);
+
+  const query = QUERIES[Math.floor(Math.random() * QUERIES.length)];
+  const searchRes = http.post(
+    `${BASE_URL}/api/search`,
+    JSON.stringify({ query, k: 50 }),
+    { headers: { "Content-Type": "application/json" }, tags: { endpoint: "search" } }
+  );
+  check(searchRes, { "search ok": (r) => r.status === 200 });
+
+  sleep(1 + Math.random() * 3);
+
+  let results = [];
+  try {
+    results = JSON.parse(searchRes.body).results || [];
+  } catch (e) {
+    results = [];
+  }
+
+  if (results.length > 0) {
+    const pick = results[Math.floor(Math.random() * results.length)];
+    const submitRes = http.post(
+      `${BASE_URL}/api/submit`,
+      JSON.stringify({ id: pick.id }),
+      { headers: { "Content-Type": "application/json" }, tags: { endpoint: "submit" } }
+    );
+    check(submitRes, { "submit ok or rejected": (r) => [200, 409, 429].includes(r.status) });
+  }
+
+  http.post(`${BASE_URL}/api/logout`, null, { tags: { endpoint: "logout" } });
+
+  sleep(2 + Math.random() * 3);
+}
+</file>
+
+<file path="tools/mock_dres.py">
+from __future__ import annotations
+
+import os
+import time
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+app = FastAPI(title="Mock DRES")
+
+VALID_USERNAME = "student"
+VALID_PASSWORD = "student"
+SESSION_ID = "mock-session-1"
+EVALUATION_ID = "mock-eval"
+
+# KIS hoặc QA, cấu hình trong file .env
+MOCK_TASK_GROUP = os.getenv("MOCK_DRES_TASK_GROUP", "KIS").strip().upper()
+
+if MOCK_TASK_GROUP not in {"KIS", "QA"}:
+    raise ValueError("MOCK_DRES_TASK_GROUP must be KIS or QA")
+
+
+def _error(description: str, status_code: int) -> JSONResponse:
+    return JSONResponse(
+        {"status": False, "description": description},
+        status_code=status_code,
+    )
+
+
+def _submission_response(value: str):
+    if "trigger-404" in value:
+        return _error("unknown answer", 404)
+
+    if "trigger-412" in value:
+        return _error("submission window closed", 412)
+
+    if "trigger-202" in value:
+        return JSONResponse(
+            {
+                "status": True,
+                "submission": "INDETERMINATE",
+                "description": "pending judgement",
+            },
+            status_code=202,
+        )
+
+    if value == "wrong-id":
+        return {
+            "status": True,
+            "submission": "WRONG",
+            "description": "incorrect",
+        }
+
+    return {
+        "status": True,
+        "submission": "CORRECT",
+        "description": "correct",
+    }
+
+
+@app.post("/api/v2/login")
+async def login(request: Request):
+    body = await request.json()
+
+    if (
+        body.get("username") == VALID_USERNAME
+        and body.get("password") == VALID_PASSWORD
+    ):
+        return {
+            "id": "user-1",
+            "username": VALID_USERNAME,
+            "role": "PARTICIPANT",
+            "sessionId": SESSION_ID,
+        }
+
+    return _error("invalid credentials", 401)
+
+
+@app.get("/api/v2/logout")
+async def logout():
+    return {"status": True, "description": "logged out"}
+
+
+@app.get("/api/v2/client/evaluation/currentTask/{evaluation_id}")
+async def current_task(evaluation_id: str, session: str | None = None):
+    if session != SESSION_ID:
+        return _error("unauthorized", 401)
+
+    if evaluation_id != EVALUATION_ID:
+        return _error("unknown evaluation", 404)
+
+    return {
+        "name": "Task 1",
+        "taskGroup": MOCK_TASK_GROUP,
+        "taskType": "visual" if MOCK_TASK_GROUP == "KIS" else "text",
+        "duration": 300,
+    }
+
+
+@app.post("/api/v2/submit/{evaluation_id}")
+async def submit(
+    evaluation_id: str,
+    request: Request,
+    session: str | None = None,
+):
+    if session != SESSION_ID:
+        return _error("unauthorized", 401)
+
+    if evaluation_id != EVALUATION_ID:
+        return _error("unknown evaluation", 404)
+
+    body = await request.json()
+    answers = body.get("answerSets", [{}])[0].get("answers", [])
+
+    if not answers:
+        return _error("missing answer", 400)
+
+    answer = answers[0]
+
+    # QA: textual answer
+    if MOCK_TASK_GROUP == "QA":
+        if "text" not in answer:
+            return _error("QA task requires a text answer", 400)
+
+        text = answer["text"].strip()
+
+        if not text:
+            return _error("empty text answer", 400)
+
+        return _submission_response(text)
+
+    # KIS: media item answer
+    if MOCK_TASK_GROUP == "KIS":
+        if "mediaItemName" not in answer:
+            return _error("KIS task requires a media item answer", 400)
+
+        media_item_name = answer["mediaItemName"]
+        collection_name = answer.get("mediaItemCollectionName")
+
+        if not collection_name:
+            return _error("missing collection name", 400)
+
+        if collection_name.lower() != "castle5000":
+            return _error("unknown collection", 404)
+
+        return _submission_response(media_item_name)
+
+    return _error("unsupported answer format", 400)
+
+
+@app.get("/api/v2/status/time")
+async def server_time():
+    return {"timeStamp": int(time.time() * 1000)}
+
+
+@app.get("/api/v2/collection/list")
+async def collection_list():
+    return [
+        {
+            "id": "col-1",
+            "name": "Castle5000",
+            "description": "",
+            "basePath": "",
+            "itemCount": 5000,
+        }
+    ]
+
+
+@app.get("/api/v2/collection/{collection_id}")
+async def collection(collection_id: str):
+    return {
+        "collection": {
+            "id": collection_id,
+            "name": "Castle5000",
+            "itemCount": 2,
+        },
+        "items": [
+            {
+                "mediaItemId": "m1",
+                "name": "08_1002.jpg",
+                "type": "IMAGE",
+                "collectionId": collection_id,
+                "location": "08_1002.jpg",
+                "metadata": [],
+            },
+            {
+                "mediaItemId": "m2",
+                "name": "08_1010.jpg",
+                "type": "IMAGE",
+                "collectionId": collection_id,
+                "location": "08_1010.jpg",
+                "metadata": [],
+            },
+        ],
+    }
+</file>
+
+<file path=".env.example">
+# Copy this file to .env and fill in real values. .env is gitignored --
+# never commit real secrets or credentials.
+#
+# Settings are read automatically from .env by backend/app/config.py
+# (pydantic-settings, env_file=".env") -- you don't need to export these by
+# hand or pass them inline on the uvicorn command line.
+
+# --- DRES ---------------------------------------------------------------
+
+# Base URL of the DRES server.
+#   local mock DRES (tools/mock_dres.py):  http://localhost:8090
+#   a real local DRES instance:            http://localhost:8088
+#   inside the docker-compose network:     http://dres:8080
+DRES_BASE_URL=http://localhost:8090
+
+# ID of the running evaluation/run in DRES (find it in the DRES admin UI).
+# Leave unset/empty for local dev with no evaluation configured -- the app
+# then reports "no evaluation" instead of erroring.
+DRES_EVALUATION_ID=mock-eval
+
+# Timeout (seconds) for calls to DRES.
+# DRES_TIMEOUT_S=5.0
+
+# --- Session / security ---------------------------------------------------
+
+# Random secret used to sign this app's own session cookie (never sent to
+# DRES). MUST be set to a real random value in production.
+SESSION_SECRET=dev-secret
+
+# true in production (served over HTTPS via Caddy). Set to false only for
+# local dev over plain http://127.0.0.1 -- otherwise browsers silently drop
+# the cookie.
+SESSION_COOKIE_SECURE=false
+
+# --- Request limits (optional, defaults are usually fine) ----------------
+
+# MAX_K=100
+# RATE_LIMIT_PER_MIN=30
+</file>
+
+<file path=".gitignore">
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# generated offline / contains the image corpus + per-image metadata --
+# never commit any of it; rebuild locally with tools/build_index.py
+data/
+
+# original images are never committed
+*.jpg
+*.jpeg
+*.png
+!frontend/**/*.png
+
+.DS_Store
+node_modules/
+frontend/dist/
+
+# local secrets/config -- copy .env.example to .env and fill in real values
+.env
+
+# internal planning doc -- not for the public repo
+Technical note*.md
+
+# local agent config
+CLAUDE.md
+docs/agents/
+</file>
+
+<file path="docker-compose.yml">
+# Retrieval service only. In the real deployment this merges into the
+# shared compose file with `dres` and `caddy` (see technical note section 7)
+# -- `dres` there should expose its network alias as "dres" so
+# DRES_BASE_URL=http://dres:8080 resolves. Caddy terminates TLS and proxies
+# to retrieval:5000; retrieval itself must not publish to the host.
+services:
+  retrieval:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    environment:
+      DRES_BASE_URL: ${DRES_BASE_URL:-http://dres:8080}
+      DRES_EVALUATION_ID: ${DRES_EVALUATION_ID:-}
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET outside the repo}
+      MAX_K: ${MAX_K:-100}
+      RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-30}
+    volumes:
+      - ./data:/app/data:ro
+    expose:
+      - "5000"
+    mem_limit: 2g
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/health').status==200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    networks:
+      - dres_net
+
+networks:
+  dres_net:
+    external: false
+</file>
+
+<file path="pytest.ini">
+[pytest]
+pythonpath = . backend
+asyncio_mode = auto
+</file>
+
+<file path="README.md">
+# Castle5000 Retrieval
+
+Text -> image retrieval web app for ~40 students, backed by CLIP + FAISS,
+submitting results to [DRES](https://github.com/dres-dev/DRES). Implements
+an internal technical note covering the system design (not included in
+this repo).
+
+Students type a text query, get back a grid of matching images (CLIP
+embeddings + FAISS nearest-neighbor search), and submit the one they think
+is correct straight to DRES for scoring.
+
+## Repo layout
+
+```
+backend/app/        FastAPI app (main.py, search.py, dres_client.py, ...)
+backend/tests/       Unit tests (no network, no real DRES, no GPU needed)
+backend/Dockerfile
+frontend/            Static single-page UI (no build step)
+tools/build_index.py Offline: images -> embeddings -> FAISS index + thumbs
+tools/check_ids.py   Compares ids.json against a live DRES media collection
+tools/mock_dres.py   Fake DRES server for testing (200/202/401/404/412)
+tools/loadtest.js    k6 script: 40-50 concurrent login+search+submit
+data/                Generated by build_index.py; never commit images/index
+```
+
+## 1. Setup
+
+```bash
+python3.11 -m venv .venv   # 3.11, not 3.14 -- see "Known issues" below
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## 2. Build the search index (offline, once)
+
+```bash
+python tools/build_index.py --images-dir /path/to/Castle_5000 --out-dir data
+```
+
+Produces `data/index.faiss`, `data/ids.json`, `data/thumbs/`,
+`data/embeddings.npy`, `data/build_stats.json`.
+
+For local dev, symlink the real image corpus into `data/images` instead of
+copying 1GB+ of files into the repo:
+
+```bash
+ln -s /path/to/Castle_5000 data/images
+```
+
+(In a real deployment this is a real read-only bind mount instead -- see
+`docker-compose.yml`.)
+
+## 3. Configure
+
+Copy the example env file and fill it in:
+
+```bash
+cp .env.example .env
+```
+
+`backend/app/config.py` loads `.env` automatically (`pydantic-settings`,
+`env_file=".env"`) -- no need to export anything by hand or pass env vars
+inline on the uvicorn command line.
+
+| Env var | Meaning |
+|---|---|
+| `DRES_BASE_URL` | Base URL of the DRES server, e.g. `http://localhost:8090` (local mock), `http://localhost:8088` (a real local DRES instance), or `http://dres:8080` inside the compose network |
+| `DRES_EVALUATION_ID` | The ID of the running evaluation/run in DRES. Without it, `/api/task` and `/api/submit` just report "no evaluation configured" instead of erroring. Find it in the DRES admin UI for the evaluation you're running. |
+| `SESSION_SECRET` | Random secret for signing this app's own session cookie (not sent to DRES). Must be set to a real random value in production. |
+| `SESSION_COOKIE_SECURE` | `true` in production (HTTPS); `false` only for local `http://` testing. |
+
+`.env` is gitignored -- never commit real secrets or credentials. See
+`.env.example` for the full list of settings (rate limits, timeouts, etc.)
+and their defaults.
+
+## 4. Run it
+
+### Option A: local dev, no real DRES (fastest way to see it working)
+
+Spins up a fake DRES server alongside the app, so you can try the whole
+flow (login -> search -> submit) without any real DRES instance. The
+defaults in `.env.example` already point at this mock server, so this
+works as-is after `cp .env.example .env`:
+
+```bash
+source .venv/bin/activate
+uvicorn tools.mock_dres:app --port 8090 &                       # fake DRES
+uvicorn backend.app.main:app --app-dir . --port 8000 &
+open http://127.0.0.1:8000/          # login: student / student
+```
+
+- Local dev uses port **8000**, not 5000: on macOS, AirPlay Receiver
+  listens on port 5000 and answers browser requests with a `403 Access
+  denied`, even on `127.0.0.1`. (Docker still uses 5000 internally.)
+
+### Option B: against a real DRES instance
+
+Point the app at a real, already-running DRES server instead of the mock.
+Edit `.env` -- say DRES is running locally on port `8088`:
+
+```bash
+DRES_BASE_URL=http://localhost:8088
+DRES_EVALUATION_ID=<evaluation-id-from-DRES-admin-UI>
+SESSION_SECRET=dev-secret
+SESSION_COOKIE_SECURE=false
+```
+
+Then run the app the same way as Option A (no mock DRES needed this time):
+
+```bash
+source .venv/bin/activate
+uvicorn backend.app.main:app --app-dir . --port 8000 &
+open http://127.0.0.1:8000/          # login with a real DRES account
+```
+
+**How submission actually works:** students never talk to DRES directly.
+Clicking "Submit" in the UI sends `POST /api/submit {"id": "<image_id>"}` to
+*this app*, which looks up the student's DRES session and forwards it as
+`POST /api/v2/submit/{evaluationId}` to DRES
+(`backend/app/dres_client.py`'s `submit()`). That's deliberate: it lets the
+app rate-limit submissions, validate the image ID exists, and handle an
+expired DRES session without ever caching the student's password.
+
+To submit a result from the command line (e.g. for testing, without
+clicking through the UI), log in first to get a session cookie, then call
+`/api/submit` with that cookie:
+
+```bash
+# 1. Log in (through this app, not DRES directly) and save the session cookie
+curl -s -c cookies.txt -X POST http://127.0.0.1:8000/api/login \
+  -H "Content-Type: application/json" \
+  -d '{"username": "student", "password": "student"}'
+
+# 2. Submit an image ID using that cookie
+curl -s -b cookies.txt -X POST http://127.0.0.1:8000/api/submit \
+  -H "Content-Type: application/json" \
+  -d '{"id": "08_1002.jpg"}'
+```
+
+To sanity-check the DRES connection itself, independent of this app, call
+DRES's own API directly:
+
+```bash
+# Log in directly against DRES -> returns a sessionId
+curl -s -X POST http://localhost:8088/api/v2/login \
+  -H "Content-Type: application/json" \
+  -d '{"username": "student", "password": "student"}'
+# -> {"id": "...", "username": "student", "sessionId": "<session-id>", ...}
+
+# Submit directly against DRES using that sessionId
+curl -s -X POST "http://localhost:8088/api/v2/submit/<evaluation-id>?session=<session-id>" \
+  -H "Content-Type: application/json" \
+  -d '{"answerSets": [{"answers": [{"mediaItemName": "08_1002.jpg"}]}]}'
+```
+
+**Before go-live**, confirm DRES actually created media items under the
+exact filenames in `data/ids.json`:
+
+```bash
+python tools/check_ids.py \
+  --dres-base-url http://localhost:8088 \
+  --username admin --password admin \
+  --collection-name Castle5000 \
+  --ids-path data/ids.json
+```
+
+## Tests
+
+```bash
+pytest   # 18 tests, no network/GPU: FAISS top-k logic + DRES client against tools/mock_dres.py
+```
+
+## Docker
+
+```bash
+docker compose build
+docker compose up -d
+```
+
+`docker-compose.yml` is just the `retrieval` service, meant to merge into
+the shared compose file with `dres` and `caddy` (per the note). It never
+publishes a host port; only `expose`s 5000 for Caddy inside the same
+compose network. It reads `DRES_BASE_URL`, `DRES_EVALUATION_ID`,
+`SESSION_SECRET`, etc. the same way `docker compose` always does -- from
+a `.env` file in the project root -- so the same file from step 3 works
+here too (`SESSION_SECRET` has no default and is required).
+
+## Load test
+
+```bash
+k6 run tools/loadtest.js --env BASE_URL=http://127.0.0.1:8000 --env VUS=10 --env DURATION=1m
+```
+
+Not yet run against a real VPS/domain with 40-50 real DRES accounts --
+needs that infrastructure (note section 9's load-test row).
+
+## Known issues
+
+- **macOS: faiss + torch in the same process crashes** (`OMP: Error #15`,
+  then a segfault once real work runs on both). Both bundle their own
+  OpenMP runtime. Fixed in `backend/app/search.py` and
+  `tools/build_index.py` by forcing single-threaded OpenMP
+  (`KMP_DUPLICATE_LIB_OK=TRUE`, `OMP_NUM_THREADS=1`,
+  `faiss.omp_set_num_threads(1)`, `torch.set_num_threads(1)`) before
+  either library does real work. This costs nothing here: the backend only
+  ever encodes one short query string per request, and the offline index
+  build still uses the GPU (MPS) for the expensive part (image encoding);
+  only FAISS's own tiny flat-index operations are forced single-threaded.
+- **Python 3.14 (the system default here) has no working `faiss`/`torch`
+  wheels yet** -- the venv was built with Homebrew's `python3.11` instead.
+- `check_ids.py` and the real DRES integration test (note section 9) have
+  not been run against the actually-deployed DRES+evaluation yet; they
+  need real admin credentials and a created media collection first.
+
+## DRES integration: verified against the real spec
+
+`backend/app/dres_client.py` and `tools/mock_dres.py` were written against
+the actual public DRES v2 OpenAPI spec
+(`github.com/dres-dev/DRES`, `doc/oas.json`, checked 2026-10-06), not
+guessed -- endpoint paths, `LoginRequest`/`ApiUser`/`ApiClientSubmission`/
+`ApiClientAnswer`/`SuccessfulSubmissionsStatus`/`ApiClientTaskTemplateInfo`
+field names all come from that file. Two gaps found that need checking
+against the actual deployed DRES instance before go-live:
+
+1. `ApiClientTaskTemplateInfo` (the `/api/v2/client/evaluation/currentTask`
+   response) has no task-start timestamp, only a `duration`. The frontend
+   therefore shows an *approximate* countdown (`~m:ss`) measured from when
+   it first observed the task, not DRES's authoritative clock. If the
+   deployed DRES exposes a start time somewhere else, wire it in instead.
+2. The spec's own security annotations are empty (`"security": []`) on
+   every endpoint even though 401s clearly happen in practice (confirmed
+   against the locally running DRES at `localhost:8080`, which returns 401
+   on `/api/v2/evaluation/info/list` without a session) -- the spec's
+   `security` field just isn't populated, not a real absence of auth.
+
+## Decisions made on the note's open questions (section 11)
+
+These were genuinely open in the note; here's what this implementation
+assumes, so they can be corrected before go-live if wrong:
+
+- **Codebase**: none existed; built from scratch per the note's suggested
+  stack (FastAPI backend, plain static frontend, one container).
+- **Query modality**: text only (CLIP text encoder), per the note's own
+  assumption.
+- **Embedding model**: `open_clip` `ViT-B-32` / `laion2b_s34b_b79k`, CPU- and
+  Apple-Silicon-MPS-friendly, 512-dim. Swappable via `EMBED_MODEL_NAME` /
+  `EMBED_PRETRAINED`, but the backend and `tools/build_index.py` must agree
+  (changing it requires rebuilding the index).
+- **Image IDs**: the filename, including extension, exactly as it appears
+  in the source image directory (e.g. `08_1002.jpg`). All 5000 filenames
+  in the real corpus are already unique and stable, so no renaming was
+  needed. This value is sent verbatim as `mediaItemName` to DRES --
+  **run `tools/check_ids.py` against the real DRES media collection before
+  go-live** to confirm DRES created items under these exact names.
+- **DRES session on 401 during submit**: the note says both "retry login
+  once" and "never retry POST submit, and never cache the password." Since
+  the password is never cached (per the note's own security requirement),
+  this implementation resolves the tension by invalidating the local
+  session and asking the student to log in again, rather than silently
+  re-authenticating -- see `backend/app/main.py`'s `submit`/`get_task`
+  handlers and the comment in `dres_client.py`'s `DresAuthError`.
+- **Image/thumb auth**: chose "require login" (not Referer-based) for
+  `/images/{id}` and `/thumbs/{id}` -- simpler and matches the rest of the
+  API.
+
+Still open, deliberately not decided here (need your input / the real
+VPS): per-student vs per-group accounts, the exact scoring/penalty rules
+(only affects the confirm-dialog copy), and the final latency threshold
+(section 9's "ngưỡng cần chốt").
+</file>
+
+<file path="requirements.txt">
+numpy
+pillow
+open_clip_torch
+torch
+faiss-cpu
+fastapi
+uvicorn[standard]
+httpx
+pydantic
+pydantic-settings
+python-multipart
+itsdangerous
+pytest
+pytest-asyncio
+</file>
+
+</files>

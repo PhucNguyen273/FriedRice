@@ -1,0 +1,17 @@
+﻿ID,Query,Translated_EN,Num_GT,First_Rank,P@5,P@10,R@10,R@50,R@100,AP,RR,nDCG@10,nDCG@50,Took_ms
+1,Luca and Linh is cooking,Luca and Linh is cooking,3,>100,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,1339
+2,Ảnh có 10 người,He's got 10 men.,9,10,0.0,0.1,0.1111,0.2222,0.2222,0.0168,0.1,0.0679,0.1121,2351
+3,Stevan mặc áo xanh đang nấu ăn 1 mình,Stevan in blue is cooking alone.,33,>100,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,2502
+4,5 people,5 people,1,>100,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,1254
+5,2 man,2 man,2,>100,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,1280
+6,luca đang sửa camera,luca's fixing the camera.,1,1,0.2,0.1,1.0,1.0,1.0,1.0,1.0,1.0,1.0,2294
+7,Tien and Klaus is opening the fridge,Tien and Klaus is opening the fridge,2,20,0.0,0.0,0.0,0.5,1.0,0.0369,0.05,0.0,0.1396,1241
+8,bức ảnh cuối thầy Linh rửa chén,The last picture of Ling Ling washing the dishes,1,>100,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,2457
+9,1 mã qr code,1 qr code,1,1,0.2,0.1,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1954
+10,Nước cam hộp hay nước cam chai nhựa,Canned orange juice or plastic orange juice,2,>100,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,2380
+11,ảnh kỹ thuật số,digital image,49,1,0.8,0.7,0.1429,0.5714,0.6939,0.4633,1.0,0.7752,0.6336,1898
+12,"3 người trong hình, florian đứng bên phải onanong đang nấu","Three people in the picture, the falafel standing on the right side of the cooking.",2,>100,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,3560
+13,1 cái đĩa cheese màu cam,An orange cheese plate.,1,>100,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,2329
+14,bjorn mang 1 cái khăn,Bjorn wears a towel.,4,>100,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,2238
+15,cái ấm trà vừa được lau chùi và bỏ sang bàn bên cạnh túi trà,The teapot was just cleaned and put on the table next to the tea bag.,1,>100,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,3161
+16,florian cầm 1 trái dứa,fladrian's got a pineapple in his hand.,1,>100,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,2506

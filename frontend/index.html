@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Castle5000 Retrieval</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+
+<body>
+  <header class="statusbar" id="statusbar" hidden>
+    <span id="task-name">Chưa có task đang chạy</span>
+    <button id="toggle-qa-btn" type="button" hidden>Khung trả lời QA</button>
+    <span class="spacer"></span>
+    <span id="user-name"></span>
+    <button id="logout-btn">Đăng xuất</button>
+  </header>
+
+  <main>
+    <!-- LOGIN -->
+    <section id="login-view">
+      <form id="login-form">
+        <h1>Castle5000 Retrieval</h1>
+
+        <label>
+          Tên đăng nhập (DRES)
+          <input
+            type="text"
+            id="username"
+            autocomplete="username"
+            required
+          />
+        </label>
+
+        <label>
+          Mật khẩu
+          <input
+            type="password"
+            id="password"
+            autocomplete="current-password"
+            required
+          />
+        </label>
+
+        <button type="submit">Đăng nhập</button>
+
+        <p class="error" id="login-error" hidden></p>
+      </form>
+    </section>
+
+    <!-- KIS & QA: IMAGE SEARCH -->
+    <section id="search-view" hidden>
+      <form id="search-form">
+        <input
+          type="text"
+          id="query-input"
+          placeholder="Nhập mô tả tiếng Việt hoặc tiếng Anh (vd: người đàn ông nấu ăn trong bếp)"
+          maxlength="300"
+          required
+        />
+
+        <select id="k-select" title="Số lượng kết quả hiển thị">
+          <option value="50">Top 50</option>
+          <option value="100" selected>Top 100</option>
+        </select>
+
+        <button type="submit">Tìm</button>
+      </form>
+
+      <div id="query-history" class="history-bar" hidden></div>
+
+      <p id="search-meta"></p>
+
+      <div id="results-grid" class="grid"></div>
+    </section>
+
+    <!-- QA: FLOATING TEXT ANSWER -->
+    <section id="qa-view" class="view qa-floating" hidden>
+      <div class="qa-panel">
+        <div class="qa-header">
+          <h2>Question & Answer</h2>
+          <button id="close-qa-btn" type="button" title="Ẩn khung trả lời">Ẩn</button>
+        </div>
+
+        <p class="qa-instruction">
+          Xem câu hỏi trên DRES Viewer của ban tổ chức,
+          sau đó nhập câu trả lời ngắn gọn vào ô bên dưới.
+        </p>
+
+        <form id="qa-form">
+          <label for="qa-answer">Câu trả lời</label>
+
+          <textarea
+            id="qa-answer"
+            rows="4"
+            maxlength="10000"
+            placeholder="Ví dụ: 3, red..."
+            required
+          ></textarea>
+
+          <button id="qa-submit-btn" type="submit">
+            Gửi câu trả lời
+          </button>
+        </form>
+
+        <p id="qa-submit-result" role="status"></p>
+      </div>
+    </section>
+  </main>
+
+  <!-- IMAGE LIGHTBOX -->
+  <div id="lightbox" class="lightbox" hidden>
+    <div class="lightbox-content">
+      <img id="lightbox-img" alt="" />
+
+      <p id="lightbox-id" class="lightbox-id"></p>
+
+      <div id="lightbox-meta" class="lightbox-meta"></div>
+
+      <div class="lightbox-actions">
+        <button id="submit-btn" type="button">Submit ảnh này</button>
+        <button id="neighbors-btn" type="button">Khung hình liền kề</button>
+        <button id="similar-btn" type="button">Ảnh tương tự</button>
+        <button id="close-lightbox-btn" type="button">Đóng</button>
+      </div>
+
+      <p id="submit-result"></p>
+    </div>
+  </div>
+
+  <!-- CONFIRM SUBMISSION -->
+  <div id="confirm-dialog" class="dialog" hidden>
+    <div class="dialog-content">
+      <p>
+        Bạn chắc chắn muốn submit ảnh này lên DRES?
+        Submit sai có thể bị trừ điểm.
+      </p>
+
+      <button id="confirm-yes">Submit</button>
+      <button id="confirm-no">Huỷ</button>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
